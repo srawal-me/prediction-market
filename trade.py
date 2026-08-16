@@ -185,6 +185,29 @@ def execute(sig, client, live, size, max_trade, log):
         return {"ok": False, "reason": f"order error: {e}", "sig": sig["question"]}
 
 
+def run_dislocations(sigs, live=False, size=DEFAULT_SIZE, max_trade=DEFAULT_MAX_TRADE):
+    """Execute (or simulate) a list of ASK_DISLOCATION signals.
+
+    Returns dict: {"traded": n, "planned": n, "log": [lines]}.
+    Reused by both the CLI and the polling loop in poll.py.
+    """
+    out = {"traded": 0, "planned": 0, "log": []}
+    if not sigs:
+        return out
+    client = None
+    if live:
+        client = get_clob_client(load_env())
+    for s in sigs:
+        res = execute(s, client, live, size, max_trade, out["log"])
+        if res.get("ok"):
+            if res.get("mode") == "dry":
+                out["planned"] += 1
+            else:
+                out["traded"] += 1
+                time.sleep(2)  # throttle real orders
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true",
@@ -213,21 +236,10 @@ def main():
         return
 
     print(f"Found {len(sigs)} dislocation signal(s). Executing...\n")
-    log = []
-    done = 0
-    for s in sigs:
-        res = execute(s, None if not live else get_clob_client(load_env()),
-                      live, args.size, args.max_trade, log)
-        if res.get("ok"):
-            done += 1
-            if res.get("mode") != "dry":
-                # throttling: one real trade at a time, small pause
-                time.sleep(2)
-        for line in log:
-            print(line)
-        log.clear()
-
-    print(f"\nDone. Traded/planned: {done}/{len(sigs)}.")
+    res = run_dislocations(sigs, live=live, size=args.size, max_trade=args.max_trade)
+    for line in res["log"]:
+        print(line)
+    print(f"\nDone. Traded/planned: {res['traded'] + res['planned']}/{len(sigs)}.")
 
 
 if __name__ == "__main__":

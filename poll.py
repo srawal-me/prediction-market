@@ -31,6 +31,7 @@ import time
 from fetch_markets import fetch_markets
 import signal_engine as se
 import notify as nt
+import trade as tr
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _STATE_FILE = os.path.join(_HERE, "poll_state.json")
@@ -39,6 +40,12 @@ DEFAULT_INTERVAL = 60      # seconds between polls
 DEFAULT_POLLS = 20         # how many polls to run (0 = forever)
 MOVE_THRESHOLD = 1.5       # % price change vs previous poll to flag a move
 RAPID_THRESHOLDS = 1.0     # % change required for the SECOND consecutive move
+
+# Auto-trade dislocations? Default OFF (dry-run/safe). Set TRADE_LIVE=true in
+# .env to place real orders (requires CLOB_PRIVATE_KEY + CLOB_FUNDER there).
+TRADE_DRYRUN_DEFAULT = True
+TRADE_SIZE = float(os.environ.get("TRADE_SIZE", "5"))
+TRADE_MAX_TRADE = float(os.environ.get("TRADE_MAX_TRADE", "50"))
 
 
 def load_baseline():
@@ -131,6 +138,17 @@ def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD, telegram=Fa
     static = [s for s in static if s["type"] in ("ASK_DISLOCATION", "INCONSISTENCY")]
 
     all_new = moves + static
+
+    # ACT: auto-trade cashable dislocations (the only direction-free edge).
+    # Default = dry-run (logs plan, spends $0). Live requires TRADE_LIVE=true in .env.
+    trade_live = os.environ.get("TRADE_LIVE", "").lower() == "true"
+    dislocs = [s for s in static if s["type"] == "ASK_DISLOCATION"]
+    if dislocs:
+        tres = tr.run_dislocations(dislocs, live=trade_live,
+                                   size=TRADE_SIZE, max_trade=TRADE_MAX_TRADE)
+        for line in tres["log"]:
+            print(line)
+
     if log and all_new:
         nt.deliver(all_new, console=True, to_file=True,
                    telegram=telegram)
@@ -150,6 +168,10 @@ def main():
     ap.add_argument("--test-telegram", action="store_true",
                     help="send one test message to Telegram and exit (verify wiring)")
     args = ap.parse_args()
+
+    # Load .env into os.environ so TRADE_LIVE / TRADE_SIZE / CLOB_* are visible.
+    for k, v in nt.load_env().items():
+        os.environ.setdefault(k, v)
 
     if args.test_telegram:
         ok = nt.send_telegram("Polymarket bot connected (test) ✅")
