@@ -12,6 +12,8 @@ signals — order-book dislocations, price moves, and breaking-news momentum.
 | `notify.py` | Renders + delivers signals (console, JSONL log, Discord webhook, **Telegram**). De-dupes so you only see NEW signals. |
 | `poll.py` | **The bot.** Polls continuously, diffs prices between polls, fires `PRICE_MOVE` / `RAPID_MOVE` the moment a market moves. |
 
+See [DEPLOY.md](DEPLOY.md) for running it 24/7 on a cloud VM with Telegram alerts.
+
 ## Setup
 
 ```bash
