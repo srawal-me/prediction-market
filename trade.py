@@ -157,7 +157,6 @@ def execute(sig, client, live, size, max_trade, log):
     }
 
     if not live:
-        plan["mode"] = "DRY_RUN"
         log.append(f"[DRY-RUN] WOULD BUY {plan['size']} @ {plan['best_ask']} "
                    f"SELL @ {plan['best_bid']} => net ~${plan['net_est']} : {sig['question']}")
         return {"ok": True, "mode": "dry", **plan}
