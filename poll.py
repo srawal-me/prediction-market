@@ -117,7 +117,7 @@ def detect_moves(prev, cur, move_thr):
     return out
 
 
-def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD):
+def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD, telegram=False):
     """One poll. Returns (new_move_signals, updated_baseline)."""
     markets = fetch_markets(limit=200, active_only=True)
     cur = snapshot(markets)
@@ -133,7 +133,7 @@ def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD):
     all_new = moves + static
     if log and all_new:
         nt.deliver(all_new, console=True, to_file=True,
-                   telegram=args.telegram)
+                   telegram=telegram)
 
     return all_new, cur
 
@@ -158,7 +158,7 @@ def main():
 
     if args.once:
         print("Single poll...\n")
-        _, state = run_once()
+        _, state = run_once(telegram=args.telegram)
         save_baseline(state)
         return
 
@@ -172,7 +172,8 @@ def main():
             cycle = f"[{n}]" if args.polls else "[loop]"
             print(f"{cycle} polling...", end=" ", flush=True)
             try:
-                new, state = run_once(interval_state=state, log=True, move_thr=args.move_thr)
+                new, state = run_once(interval_state=state, log=True,
+                                      move_thr=args.move_thr, telegram=args.telegram)
                 print(f"done. {len(new)} new signal(s)." if new else "quiet.")
             except Exception as e:
                 print(f"error: {e}")
