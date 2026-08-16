@@ -32,7 +32,7 @@ from fetch_markets import fetch_markets
 import signal_engine as se
 import notify as nt
 import trade as tr
-import paper as pp
+import strategies as st
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _STATE_FILE = os.path.join(_HERE, "poll_state.json")
@@ -140,19 +140,11 @@ def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD, telegram=Fa
 
     all_new = moves + static
 
-    # ---- PAPER TRADING (virtual $1000 test) ----
-    # ARB: exploit live bid>ask dislocations (direction-free, instant round-trip).
-    # MOMENTUM: open on RAPID_MOVE UP, hold, close on take/stop/time (DIRECTIONAL,
-    # risky - its P/L is experimental). Notifications sent per trade + daily digest.
-    dislocs = [s for s in static if s["type"] == "ASK_DISLOCATION"]
-    if dislocs:
-        rep = pp.run_arb(dislocs, size=TRADE_SIZE, max_trade=TRADE_MAX_TRADE)
-        for r in rep:
-            print(f"[PAPER ARB] #{r['seq']} NET {r['net']:+.2f} bal ${r['balance_after']:.2f}")
-    # momentum opens + manage existing positions
-    pp.open_momentum(moves, markets, size=TRADE_SIZE)
-    pp.manage_positions(markets)
-    pp.maybe_daily_summary()
+    # ---- ISOLATED VIRTUAL SIMULATION (each strategy = own $1000 ledger) ----
+    # Runs ARB / MOM / FOLLOW / REVERT / FADE / INCON in isolation so we can
+    # compare which one actually makes money at the 7-day review. Virtual only.
+    st.dispatch(markets, moves, static)
+    st.daily_digest()
 
     if log and all_new:
         nt.deliver(all_new, console=True, to_file=True,
