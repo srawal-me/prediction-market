@@ -117,6 +117,9 @@ def detect_ask_dislocation(markets, thr=THRESHOLDS):
             "edge_cents": round(edge_cents, 2),
             "volume24h": round(vol, 0),
             "score": round(edge_cents + min(20, vol / 50_000), 1),
+            # order keys for the executor (token_id per outcome, parallel to outcomes)
+            "clob_token_ids": m.get("clob_token_ids") or [],
+            "outcomes": m.get("outcomes") or [],
         })
     return out
 
