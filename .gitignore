@@ -1,0 +1,17 @@
+# Secrets — never commit
+.env
+
+# Runtime state / logs
+signal_state.json
+poll_state.json
+signals_log.jsonl
+
+# Old debug captures
+full_body.txt
+raw_body.txt
+parse_test.py
+test_parser.py
+
+# Python caches
+__pycache__/
+*.pyc
