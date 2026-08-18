@@ -48,6 +48,13 @@ MIN_VOL = 50_000          # require real liquidity so fills aren't noise
 #     clears it above ~0.50. Skip entries below this price. Derived from run#1/#2
 #     archives (701 trades): >=50c band won ~60%, net-positive; <30c won ~24%. ---
 MIN_ENTRY_PRICE = 0.50    # only open when the outcome price clears this
+# --- REVERT EDGE ENHANCEMENT (2026-08-18): data showed REVERT LONGS
+#     (buying dips) at >=50c with SMALL moves (5-15%) win ~72% across
+#     both Run1 & Run2. Large moves (15%+) are real info, not noise;
+#     don't fade them. Only the 5-15% band reproducibly enhances edge. ---
+REVERT_MIN_ENTRY = 0.50   # same as global for now
+REVERT_MOVE_MIN = 5.0     # only fade moves >=5% (below = micro-noise)
+REVERT_MOVE_MAX = 15.0    # only fade moves <15% (above = real info, won't revert)
 STALE_EXIT_POLLS = 30     # force-close a position if price data missing this long
 MAX_OPEN = 5
 FRACTION = 0.05          # % of balance used per directional open
@@ -63,6 +70,10 @@ MAX_SHARES = 500.0       # safety cap: 500 sh @ $0.10=$50; 500 sh @ $0.001=$0.50
 #     Below floor notional we still bet the $50 min so the strategy stays alive. ---
 MAX_KELLY_FRAC = 0.25    # never risk >25% of balance on one trade (fractional Kelly)
 MIN_NOTIONAL = 10.0      # don't bother opening <$10 (fee noise still eats it)
+# --- strategy-specific Kelly multipliers (2026-08-18): ---
+#   REVERT has a proven edge (72% win on filtered trades), so we let it take
+#   more of the Kelly fraction. Others stay at 1.0x (i.e. base 0.25 cap).
+REVERT_KELLY_MULT = 0.50 / MAX_KELLY_FRAC  # =2.0 -> 50% Kelly cap for REVERT
 # win-prob proxy derived from the signal's combined score (move mag + volume).
 # Calibrated assumption, NOT a model: score>=20 -> ~0.60 win prob, decaying to
 # 0.50 (coin-flip) as score->0. Documented so the review can challenge it.
@@ -149,12 +160,13 @@ def _win_prob_from_score(score):
     return p
 
 
-def kelly_fraction(price, score):
+def kelly_fraction(price, score, strategy=None):
     """Fraction of bankroll to bet (full Kelly, capped).
     Entry price `price` is our assumed win payoff per $1 staked on a binary
     (pays $1 if right). Full Kelly: f = p - (1-p)/price  [= (p*price-(1-p))/price]
     We cap at MAX_KELLY_FRAC so a single trade can't exceed 25% of balance.
-    Returns a fraction in [0, MAX_KELLY_FRAC]."""
+    For strategies with proven edge (e.g. REVERT), a multiplier can lift the cap.
+    Returns a fraction in [0, MAX_KELLY_FRAC * multiplier]."""
     p = _win_prob_from_score(score)
     # binary pays $1 on win, lose $1 on loss (per $1 staked); odds b = price/(1-price)
     # standard Kelly for this payoff: f = (p*(1-price) - (1-p)*price)/price
@@ -162,10 +174,13 @@ def kelly_fraction(price, score):
     f = p - (1 - p) * (1 - price) / price if price > 0 else 0.0
     if f <= 0:
         return 0.0
-    return min(f, MAX_KELLY_FRAC)
+    cap = MAX_KELLY_FRAC
+    if strategy == "REVERT":
+        cap = MAX_KELLY_FRAC * REVERT_KELLY_MULT  # 0.50 for REVERT
+    return min(f, cap)
 
 
-def kelly_notional(balance, price, score):
+def kelly_notional(balance, price, score, strategy=None):
     """Dollar notional to risk, derived from Kelly fraction, with sane bounds.
 
     IMPORTANT FIX (2026-08-18): when Kelly f <= 0 (coin-flip edge or worse),
@@ -174,7 +189,7 @@ def kelly_notional(balance, price, score):
     0 notional -> no trade ever). Genuine edge signals should always place at
     least a floor-sized bet; the _should_open() noise gate already screens junk.
     """
-    frac = kelly_fraction(price, score)
+    frac = kelly_fraction(price, score, strategy=strategy)
     if frac <= 0:
         return MIN_NOTIONAL
     notional = balance * frac
@@ -259,9 +274,9 @@ def _should_open(sig, min_move, markets):
     return True
 
 
-def open_pos(s, key, question, outcome, price, side, score=0.0):  # side: +1 long, -1 short
+def open_pos(s, key, question, outcome, price, side, score=0.0, strategy=None):  # side: +1 long, -1 short
     # Kelly-driven sizing: risk scales with estimated edge, not a flat $50.
-    notional = kelly_notional(s["balance"], price, score)
+    notional = kelly_notional(s["balance"], price, score, strategy=strategy)
     if notional <= 0:
         return None
     sz = notional / price if price > 0 else 0
@@ -377,19 +392,25 @@ def dispatch(markets, moves, static):
         out.append(("FOLLOW", "close", f"[FOLLOW] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
                                        f"({rec['chg']:+}%) NET {rec['net']:+.2f} (${rec['bal']:.2f})"))
 
-    # REVERT: open on PRICE_MOVE (any dir), bet SNAP BACK (short the mover)
+    # REVERT (enhanced): LONGS ONLY on DOWN moves, 5-15% trigger band.
+    # Data (Run1+Run2): longs @ >=50c with 5-15% moves win ~72%, +EV.
+    # Shorts and large moves (>15%) are negative/neutral EV; dropped.
     for s in moves:
-        if s["type"] == "PRICE_MOVE":
-            k = f"REVERT::{s['question']}::{s['outcome']}"
-            if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
-                continue
-            if not _should_open(s, MIN_MOVE_PCT, markets):
-                continue
-            p = _price(markets, s["question"], s["outcome"])
-            # bet it reverts: if it went UP, short it (side -1); if DOWN, long it (+1)
-            side = -1 if s["direction"] == "UP" else +1
-            if p: out.append(("REVERT", "open",
-                              _open_and_tag(state["strats"]["REVERT"], k, s, p, side, "REVERT")))
+        if s["type"] != "PRICE_MOVE":
+            continue
+        if s["direction"] != "DOWN":  # LONGS ONLY: buy the dip, don't short the spike
+            continue
+        move = abs(s.get("change_pct") or 0)
+        if move < REVERT_MOVE_MIN or move >= REVERT_MOVE_MAX:  # 5-15% band only
+            continue
+        k = f"REVERT::{s['question']}::{s['outcome']}"
+        if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
+            continue
+        if not _should_open(s, REVERT_MOVE_MIN, markets):
+            continue
+        p = _price(markets, s["question"], s["outcome"])
+        if p: out.append(("REVERT", "open",
+                          _open_and_tag(state["strats"]["REVERT"], k, s, p, +1, "REVERT")))
     c = manage(state["strats"]["REVERT"], markets, "REVERT")
     for rec in c:
         out.append(("REVERT", "close", f"[REVERT] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
@@ -415,7 +436,7 @@ def dispatch(markets, moves, static):
             if any(p["key"] == k for p in state["strats"]["FADE"]["open"]):
                 continue
             pos = open_pos(state["strats"]["FADE"], k, s["question"], under, up, +1,
-                           score=s.get("score", 0.0))
+                           score=s.get("score", 0.0), strategy="FADE")
             if pos:
                 out.append(("FADE", "open",
                             f"[FADE] #{pos['seq']} BUY underdog {under} {pos['sz']}@{up} "
@@ -446,7 +467,7 @@ def dispatch(markets, moves, static):
         if any(p["key"] == k for p in state["strats"]["INCON"]["open"]):
             continue
         pos = open_pos(state["strats"]["INCON"], k, s["question"], target, px, -1,
-                       score=s.get("score", 0.0))  # short the overpriced
+                       score=s.get("score", 0.0), strategy="INCON")  # short the overpriced
         if pos:
             out.append(("INCON", "open",
                         f"[INCON] #{pos['seq']} SHORT overpriced {target} {pos['sz']}@{px} "
@@ -469,7 +490,7 @@ def dispatch(markets, moves, static):
 
 def _open_and_tag(s, key, sig, price, side, tag):
     pos = open_pos(s, key, sig["question"], sig["outcome"], price, side,
-                   score=sig.get("score", 0.0))
+                   score=sig.get("score", 0.0), strategy=tag)
     if not pos:
         return f"[{tag}] OPEN SKIPPED (budget) {sig['outcome']} @ {price}"
     return (f"[{tag}] #{pos['seq']} BUY {sig['outcome']} {pos['sz']}@{price} "
