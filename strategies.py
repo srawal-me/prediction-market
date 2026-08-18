@@ -41,6 +41,13 @@ ROUND_TRIP_FEE = 2 * FEE   # total friction paid per round trip (entry + exit)
 MIN_EDGE_RATIO = 0.03     # arb edge must exceed this % to clear fees + buffer
 MIN_MOVE_PCT = 5.0        # directional entries only on moves >= this % (noise filter)
 MIN_VOL = 50_000          # require real liquidity so fills aren't noise
+# --- EV EDGE FILTER (2026-08-18): the data showed our signal only has positive
+#     edge on outcomes priced >= ~0.50. Cheaper outcomes (esp. <30c) collapse to a
+#     coin-flip and the 2% round-trip fee bleeds them. Break-even win rate for a
+#     long at price p is p, so a 0.30 outcome needs 30% wins; our signal only
+#     clears it above ~0.50. Skip entries below this price. Derived from run#1/#2
+#     archives (701 trades): >=50c band won ~60%, net-positive; <30c won ~24%. ---
+MIN_ENTRY_PRICE = 0.50    # only open when the outcome price clears this
 STALE_EXIT_POLLS = 30     # force-close a position if price data missing this long
 MAX_OPEN = 5
 FRACTION = 0.05          # % of balance used per directional open
@@ -233,15 +240,21 @@ def _should_open(sig, min_move, markets):
     """Fee-bleed guard for directional entries: skip noise.
 
     Only open when (a) the triggering move is large enough to be a real signal
-    rather than micro-noise, and (b) the market has real liquidity so the move
-    isn't a thin order book jittering. Without this we open on every 1.5% wiggle
-    and just pay round-trip fees into a zero-edge market.
+    rather than micro-noise, (b) the market has real liquidity so the move isn't
+    a thin order book jittering, and (c) the outcome price clears MIN_ENTRY_PRICE
+    so we only trade where our signal has positive expected value (the 2% fee
+    kills edges on cheap outcomes).
     """
     move = abs(sig.get("change_pct") or 0)
     if move < min_move:
         return False
     vol = sig.get("volume24h") or 0
     if vol < MIN_VOL:
+        return False
+    # EV edge filter: require the entry price to clear MIN_ENTRY_PRICE.
+    price = sig.get("new_price") or sig.get("price") or _price(
+        markets, sig.get("question"), sig.get("outcome"))
+    if price is not None and price > 0 and price < MIN_ENTRY_PRICE:
         return False
     return True
 
@@ -396,6 +409,9 @@ def dispatch(markets, moves, static):
             under = outs[lo]; up = prices[lo]
             k = f"FADE::{s['question']}::{under}"
             if up is None or up <= 0: continue
+            # EV edge filter: underdog must clear MIN_ENTRY_PRICE or the 2% fee
+            # eats the bet (our signal has no edge on sub-50c outcomes).
+            if up < MIN_ENTRY_PRICE: continue
             if any(p["key"] == k for p in state["strats"]["FADE"]["open"]):
                 continue
             pos = open_pos(state["strats"]["FADE"], k, s["question"], under, up, +1,
