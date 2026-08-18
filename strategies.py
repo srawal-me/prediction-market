@@ -145,6 +145,17 @@ def _price(markets, question, outcome):
 
 
 # ---------------------------------------------------------------------------
+# Market-type classifier (for calibration / polytope analysis)
+# ---------------------------------------------------------------------------
+SPORTS_KW = ("vs","winner","game","match","league","nba","nfl","nhl","mlb","soccer",
+             "ufc","fight","esports","lol","csgo","dota","over","under","championship",
+             "playoff","final","round","set","map","kill","race","prix","golf","tennis","boxing")
+def _market_type(question):
+    q = (question or "").lower()
+    return "sports" if any(k in q for k in SPORTS_KW) else "other"
+
+
+# ---------------------------------------------------------------------------
 # Kelly sizing (the "mathematician" upgrade)
 # ---------------------------------------------------------------------------
 def _win_prob_from_score(score):
@@ -290,9 +301,15 @@ def open_pos(s, key, question, outcome, price, side, score=0.0, strategy=None): 
         return None
     s["balance"] -= cost
     s["seq"] += 1
+    # instrumentation for calibration / Brier / KL (mathematician upgrade)
+    assumed_pwin = _win_prob_from_score(score)
+    mtype = _market_type(question)
+    # move_pct will be set by caller if available
     pos = {"seq": s["seq"], "key": key, "q": question, "o": outcome,
            "entry": price, "sz": round(sz, 4), "cost": round(cost, 2),
-           "side": side, "polls": 0, "ts": int(time.time())}
+           "side": side, "polls": 0, "ts": int(time.time()),
+           "assumed_pwin": round(assumed_pwin, 4), "score": score,
+           "market_type": mtype, "move_pct": 0.0, "strategy": strategy}
     s["open"].append(pos)
     return pos
 
@@ -317,12 +334,24 @@ def manage(s, markets, strat_key):
                 s["balance"] += proceed
                 s["realized_pnl"] += net
                 s["volume"] += pos["cost"] + proceed
-                s["trades"].append({"seq": pos["seq"], "ts": int(time.time()),
-                                    "strat": strat_key, "q": pos["q"], "o": pos["o"],
-                                    "entry": pos["entry"], "exit": price,
-                                    "chg": 0.0, "net": round(net, 2),
-                                    "bal": round(s["balance"], 2),
-                                    "note": "stale-exit (no price)"})
+                p = pos.get("assumed_pwin", 0.5)
+                win = 1 if net > 0 else 0
+                brier = (p - win) ** 2
+                rec = {"seq": pos["seq"], "ts": int(time.time()),
+                       "strat": strat_key, "q": pos["q"], "o": pos["o"],
+                       "entry": pos["entry"], "exit": price,
+                       "chg": 0.0, "net": round(net, 2),
+                       "bal": round(s["balance"], 2),
+                       "assumed_pwin": round(p, 4),
+                       "score": pos.get("score", 0.0),
+                       "move_pct": 0.0,
+                       "brier": round(brier, 6),
+                       "reliability": round(brier, 6),
+                       "resolution": round((win - 0.5) ** 2, 6),
+                       "market_type": pos.get("market_type", "unknown"),
+                       "strategy": pos.get("strategy", strat_key),
+                       "note": "stale-exit (no price)"}
+                s["trades"].append(rec)
                 closed.append({"seq": pos["seq"], "stale": True})
                 continue
             still.append(pos); continue
@@ -336,10 +365,25 @@ def manage(s, markets, strat_key):
         s["balance"] += proceed
         s["realized_pnl"] += net
         s["volume"] += pos["cost"] + proceed
+        # instrumentation: Brier components, assumed_pwin, move_pct, market_type
+        win = 1 if net > 0 else 0
+        p = pos.get("assumed_pwin", 0.5)
+        brier = (p - win) ** 2
+        reliability = (p - win) ** 2  # same for single obs; decomposed later
+        resolution = (win - 0.5) ** 2  # base rate 0.5 for binary
+        uncertainty = 0.25  # max entropy for p=0.5
         rec = {"seq": pos["seq"], "ts": int(time.time()), "strat": strat_key,
                "q": pos["q"], "o": pos["o"], "entry": pos["entry"],
                "exit": price, "chg": round(chg * 100, 2), "net": round(net, 2),
-               "bal": round(s["balance"], 2)}
+               "bal": round(s["balance"], 2),
+               "assumed_pwin": round(p, 4),
+               "score": pos.get("score", 0.0),
+               "move_pct": round(abs(chg * 100), 2),
+               "brier": round(brier, 6),
+               "reliability": round(reliability, 6),
+               "resolution": round(resolution, 6),
+               "market_type": pos.get("market_type", "unknown"),
+               "strategy": pos.get("strategy", strat_key)}
         s["trades"].append(rec)
         closed.append(rec)
     s["open"] = still
