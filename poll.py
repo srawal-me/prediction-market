@@ -135,8 +135,11 @@ def run_once(interval_state=None, log=True, move_thr=MOVE_THRESHOLD, telegram=Fa
 
     # also run the static one-shot detectors for completeness
     static = se.run_all(markets=markets)
-    # keep only the cashable ASK_DISLOCATION + any INCONSISTENCY (rare but real)
-    static = [s for s in static if s["type"] in ("ASK_DISLOCATION", "INCONSISTENCY")]
+    # keep the cashable static signals. STALE_EXTREME feeds the FADE strategy
+    # (fade the 99% favorite); it was wrongly stripped out before, so FADE never
+    # fired. signal_engine already gates it to high-volume non-sports extremes.
+    static = [s for s in static if s["type"] in
+              ("ASK_DISLOCATION", "INCONSISTENCY", "STALE_EXTREME")]
 
     all_new = moves + static
 

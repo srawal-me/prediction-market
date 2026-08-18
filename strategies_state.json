@@ -1,0 +1,131 @@
+{
+  "started_day": "2026-08-18",
+  "last_summary": null,
+  "strats": {
+    "ARB": {
+      "key": "ARB",
+      "name": "Dislocation arb (bid>ask)",
+      "balance": 1000.0,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [],
+      "seq": 0
+    },
+    "MOM": {
+      "key": "MOM",
+      "name": "Momentum follow (rapid up)",
+      "balance": 950.000005,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [
+        {
+          "seq": 1,
+          "key": "MOM::Will it rain?::No",
+          "q": "Will it rain?",
+          "o": "No",
+          "entry": 0.45,
+          "sz": 111.1111,
+          "cost": 50.0,
+          "side": 1,
+          "polls": 1,
+          "ts": 1787043091
+        }
+      ],
+      "seq": 1
+    },
+    "FOLLOW": {
+      "key": "FOLLOW",
+      "name": "Trend follow (price-move up)",
+      "balance": 949.999995,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [
+        {
+          "seq": 1,
+          "key": "FOLLOW::Will it rain?::Yes",
+          "q": "Will it rain?",
+          "o": "Yes",
+          "entry": 0.55,
+          "sz": 90.9091,
+          "cost": 50.0,
+          "side": 1,
+          "polls": 1,
+          "ts": 1787043091
+        }
+      ],
+      "seq": 1
+    },
+    "REVERT": {
+      "key": "REVERT",
+      "name": "Mean reversion (snap-back)",
+      "balance": 949.999995,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [
+        {
+          "seq": 1,
+          "key": "REVERT::Will it rain?::Yes",
+          "q": "Will it rain?",
+          "o": "Yes",
+          "entry": 0.55,
+          "sz": 90.9091,
+          "cost": 50.0,
+          "side": -1,
+          "polls": 1,
+          "ts": 1787043091
+        }
+      ],
+      "seq": 1
+    },
+    "FADE": {
+      "key": "FADE",
+      "name": "Fade 99% favorite",
+      "balance": 990.00001,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [
+        {
+          "seq": 1,
+          "key": "FADE::Will it rain?::No",
+          "q": "Will it rain?",
+          "o": "No",
+          "entry": 0.45,
+          "sz": 22.2222,
+          "cost": 10.0,
+          "side": 1,
+          "polls": 1,
+          "ts": 1787043091
+        }
+      ],
+      "seq": 1
+    },
+    "INCON": {
+      "key": "INCON",
+      "name": "Inconsistency arb",
+      "balance": 949.999995,
+      "realized_pnl": 0.0,
+      "volume": 0.0,
+      "trades": [],
+      "open": [
+        {
+          "seq": 1,
+          "key": "INCON::Will it rain?::Yes",
+          "q": "Will it rain?",
+          "o": "Yes",
+          "entry": 0.55,
+          "sz": 90.9091,
+          "cost": 50.0,
+          "side": -1,
+          "polls": 1,
+          "ts": 1787043094
+        }
+      ],
+      "seq": 1
+    }
+  }
+}

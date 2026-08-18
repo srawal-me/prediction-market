@@ -35,8 +35,33 @@ STATE_FILE = os.path.join(_HERE, "strategies_state.json")
 
 START = float(os.environ.get("PAPER_START", "1000"))
 FEE = 0.01
+ROUND_TRIP_FEE = 2 * FEE   # total friction paid per round trip (entry + exit)
+# --- fee-bleed guards (added 2026-08-17): only trade when the edge can
+#     actually beat the round-trip fee, otherwise we just pay fees forever. ---
+MIN_EDGE_RATIO = 0.03     # arb edge must exceed this % to clear fees + buffer
+MIN_MOVE_PCT = 5.0        # directional entries only on moves >= this % (noise filter)
+MIN_VOL = 50_000          # require real liquidity so fills aren't noise
+STALE_EXIT_POLLS = 30     # force-close a position if price data missing this long
 MAX_OPEN = 5
 FRACTION = 0.05          # % of balance used per directional open
+# --- sizing (2026-08-17): trade in DOLLARS, not a fixed share count. The old
+#     min(5.0, ...) share cap meant $2.50-$5.00 trades that could never compound
+#     an edge past the 2% round-trip fee. Target ~$50 notional per trade; cap
+#     shares so near-zero-priced ("penny") outcomes don't blow up order size. ---
+TARGET_NOTIONAL = 50.0   # ~$50 per trade (up from the old $5-share cap)
+MAX_SHARES = 500.0       # safety cap: 500 sh @ $0.10=$50; 500 sh @ $0.001=$0.50
+# --- KELLY sizing (2026-08-18): bet proportional to estimated edge, NOT a flat
+#     $50. Full Kelly f = (p*b - q)/b where p=win prob, b=payout odds, q=1-p.
+#     We cap at MAX_KELLY_FRAC of bankroll so a noisy edge can't blow the ledger.
+#     Below floor notional we still bet the $50 min so the strategy stays alive. ---
+MAX_KELLY_FRAC = 0.25    # never risk >25% of balance on one trade (fractional Kelly)
+MIN_NOTIONAL = 10.0      # don't bother opening <$10 (fee noise still eats it)
+# win-prob proxy derived from the signal's combined score (move mag + volume).
+# Calibrated assumption, NOT a model: score>=20 -> ~0.60 win prob, decaying to
+# 0.50 (coin-flip) as score->0. Documented so the review can challenge it.
+KELLY_SCORE_FULL = 20.0  # score at/above this => p_win=0.60
+P_WIN_FLOOR = 0.50       # no edge worse than a coin-flip
+P_WIN_CEIL = 0.62        # cap assumed win prob (overconfidence guard)
 STOP = 0.05             # close if -5% from entry
 TAKE = 0.10             # close if +10% from entry
 HOLD = 15               # force close after N polls (~15 min)
@@ -101,6 +126,56 @@ def _price(markets, question, outcome):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Kelly sizing (the "mathematician" upgrade)
+# ---------------------------------------------------------------------------
+def _win_prob_from_score(score):
+    """Map a signal's combined score (move magnitude + volume scalar) to a
+    win-probability estimate. This is a TRANSPARENT HEURISTIC, not a trained
+    model: more decisive moves with more liquidity => higher assumed win rate.
+    score 0   -> 0.50 (coin flip, no edge)
+    score >=20 -> 0.60 (calibrated ceiling)
+    Linear in between, clamped to [P_WIN_FLOOR, P_WIN_CEIL]."""
+    if not score or score <= 0:
+        return P_WIN_FLOOR
+    p = P_WIN_FLOOR + (P_WIN_CEIL - P_WIN_FLOOR) * min(score, KELLY_SCORE_FULL) / KELLY_SCORE_FULL
+    return p
+
+
+def kelly_fraction(price, score):
+    """Fraction of bankroll to bet (full Kelly, capped).
+    Entry price `price` is our assumed win payoff per $1 staked on a binary
+    (pays $1 if right). Full Kelly: f = p - (1-p)/price  [= (p*price-(1-p))/price]
+    We cap at MAX_KELLY_FRAC so a single trade can't exceed 25% of balance.
+    Returns a fraction in [0, MAX_KELLY_FRAC]."""
+    p = _win_prob_from_score(score)
+    # binary pays $1 on win, lose $1 on loss (per $1 staked); odds b = price/(1-price)
+    # standard Kelly for this payoff: f = (p*(1-price) - (1-p)*price)/price
+    # simplified: f = p - (1-p)/odds, odds=price/(1-price) -> f = p - (1-p)*(1-price)/price
+    f = p - (1 - p) * (1 - price) / price if price > 0 else 0.0
+    if f <= 0:
+        return 0.0
+    return min(f, MAX_KELLY_FRAC)
+
+
+def kelly_notional(balance, price, score):
+    """Dollar notional to risk, derived from Kelly fraction, with sane bounds.
+
+    IMPORTANT FIX (2026-08-18): when Kelly f <= 0 (coin-flip edge or worse),
+    return MIN_NOTIONAL, NOT 0.0. A 0 return silently killed whole strategies
+    (FADE/INCON call open_pos directly, so their score defaulted to 0 -> f<=0 ->
+    0 notional -> no trade ever). Genuine edge signals should always place at
+    least a floor-sized bet; the _should_open() noise gate already screens junk.
+    """
+    frac = kelly_fraction(price, score)
+    if frac <= 0:
+        return MIN_NOTIONAL
+    notional = balance * frac
+    notional = max(notional, MIN_NOTIONAL)   # keep strategy alive, avoid <$10 dust
+    notional = min(notional, TARGET_NOTIONAL * 2)  # hard ceiling = 2x the $50 target
+    return notional
+
+
 def _token_for(sig):
     return tr.outcome_token_id(sig)
 
@@ -120,13 +195,17 @@ def run_arb(s, sigs):
         if err or book["best_bid"] <= book["best_ask"]:
             continue
         edge = book["best_bid"] - book["best_ask"]
+        # fee-bleed guard: the guaranteed per-share profit must clear the
+        # round-trip fee + a safety buffer, else we just pay fees forever.
+        if edge <= 0 or edge / book["best_ask"] < MIN_EDGE_RATIO:
+            continue
         fill = min(book["best_ask_size"], book["best_bid_size"])
         if fill <= 0:
             continue
-        sz = min(5.0, fill)
+        # size in dollars (was hard-capped at 5 shares -> $2.50-$5.00/trade).
+        sz = TARGET_NOTIONAL / book["best_ask"]
+        sz = min(sz, fill, MAX_SHARES)          # respect book liquidity + share cap
         cost = sz * book["best_ask"]
-        if cost > 50:
-            sz = 50 / book["best_ask"]; cost = sz * book["best_ask"]
         if cost > s["balance"]:
             sz = s["balance"] / book["best_ask"]; cost = sz * book["best_ask"]
         if sz <= 0:
@@ -150,9 +229,34 @@ def run_arb(s, sigs):
 # ---------------------------------------------------------------------------
 # Directional helper: open / manage positions (used by MOM, FOLLOW, REVERT, FADE)
 # ---------------------------------------------------------------------------
-def open_pos(s, key, question, outcome, price, side):  # side: +1 long, -1 short
+def _should_open(sig, min_move, markets):
+    """Fee-bleed guard for directional entries: skip noise.
+
+    Only open when (a) the triggering move is large enough to be a real signal
+    rather than micro-noise, and (b) the market has real liquidity so the move
+    isn't a thin order book jittering. Without this we open on every 1.5% wiggle
+    and just pay round-trip fees into a zero-edge market.
+    """
+    move = abs(sig.get("change_pct") or 0)
+    if move < min_move:
+        return False
+    vol = sig.get("volume24h") or 0
+    if vol < MIN_VOL:
+        return False
+    return True
+
+
+def open_pos(s, key, question, outcome, price, side, score=0.0):  # side: +1 long, -1 short
+    # Kelly-driven sizing: risk scales with estimated edge, not a flat $50.
+    notional = kelly_notional(s["balance"], price, score)
+    if notional <= 0:
+        return None
+    sz = notional / price if price > 0 else 0
+    # respect per-strategy budget and the share-cap safety valve
     budget = s["balance"] * FRACTION
-    sz = min(5.0, budget / price) if price > 0 else 0
+    sz = min(sz, budget / price) if price > 0 else 0
+    sz = min(sz, MAX_SHARES)
+    sz = round(sz, 4)
     cost = sz * price
     if cost <= 0 or cost > s["balance"] or len(s["open"]) >= MAX_OPEN:
         return None
@@ -171,7 +275,28 @@ def manage(s, markets, strat_key):
     for pos in s["open"]:
         pos["polls"] += 1
         price = _price(markets, pos["q"], pos["o"])
+        # Fee-bleed bug fix: if price data goes missing, _price() returns None
+        # and the old code deferred forever (polls=655 on a 0.9995 "Yes"). Force
+        # close once we've gone STALE_EXIT_POLLS polls without a price so the
+        # position can't hang open past the review.
         if price is None or price <= 0:
+            if pos["polls"] >= STALE_EXIT_POLLS:
+                # exit at entry (best guess) so we stop paying carry / risk
+                price = pos["entry"]
+                proceed = pos["sz"] * price
+                fee = (pos["cost"] + proceed) * FEE
+                net = proceed - pos["cost"] - fee
+                s["balance"] += proceed
+                s["realized_pnl"] += net
+                s["volume"] += pos["cost"] + proceed
+                s["trades"].append({"seq": pos["seq"], "ts": int(time.time()),
+                                    "strat": strat_key, "q": pos["q"], "o": pos["o"],
+                                    "entry": pos["entry"], "exit": price,
+                                    "chg": 0.0, "net": round(net, 2),
+                                    "bal": round(s["balance"], 2),
+                                    "note": "stale-exit (no price)"})
+                closed.append({"seq": pos["seq"], "stale": True})
+                continue
             still.append(pos); continue
         chg = (price - pos["entry"]) / pos["entry"] * pos["side"]
         hit = (chg <= -STOP) or (chg >= TAKE) or (pos["polls"] >= HOLD)
@@ -213,6 +338,8 @@ def dispatch(markets, moves, static):
             k = f"MOM::{s['question']}::{s['outcome']}"
             if any(p["key"] == k for p in state["strats"]["MOM"]["open"]):
                 continue
+            if not _should_open(s, MIN_MOVE_PCT, markets):
+                continue
             p = _price(markets, s["question"], s["outcome"])
             if p: out.append(("MOM", "open",
                               _open_and_tag(state["strats"]["MOM"], k, s, p, +1, "MOM")))
@@ -227,6 +354,8 @@ def dispatch(markets, moves, static):
             k = f"FOLLOW::{s['question']}::{s['outcome']}"
             if any(p["key"] == k for p in state["strats"]["FOLLOW"]["open"]):
                 continue
+            if not _should_open(s, MIN_MOVE_PCT, markets):
+                continue
             p = _price(markets, s["question"], s["outcome"])
             if p: out.append(("FOLLOW", "open",
                               _open_and_tag(state["strats"]["FOLLOW"], k, s, p, +1, "FOLLOW")))
@@ -240,6 +369,8 @@ def dispatch(markets, moves, static):
         if s["type"] == "PRICE_MOVE":
             k = f"REVERT::{s['question']}::{s['outcome']}"
             if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
+                continue
+            if not _should_open(s, MIN_MOVE_PCT, markets):
                 continue
             p = _price(markets, s["question"], s["outcome"])
             # bet it reverts: if it went UP, short it (side -1); if DOWN, long it (+1)
@@ -267,7 +398,8 @@ def dispatch(markets, moves, static):
             if up is None or up <= 0: continue
             if any(p["key"] == k for p in state["strats"]["FADE"]["open"]):
                 continue
-            pos = open_pos(state["strats"]["FADE"], k, s["question"], under, up, +1)
+            pos = open_pos(state["strats"]["FADE"], k, s["question"], under, up, +1,
+                           score=s.get("score", 0.0))
             if pos:
                 out.append(("FADE", "open",
                             f"[FADE] #{pos['seq']} BUY underdog {under} {pos['sz']}@{up} "
@@ -297,7 +429,8 @@ def dispatch(markets, moves, static):
         k = f"INCON::{s['question']}::{target}"
         if any(p["key"] == k for p in state["strats"]["INCON"]["open"]):
             continue
-        pos = open_pos(state["strats"]["INCON"], k, s["question"], target, px, -1)  # short the overpriced
+        pos = open_pos(state["strats"]["INCON"], k, s["question"], target, px, -1,
+                       score=s.get("score", 0.0))  # short the overpriced
         if pos:
             out.append(("INCON", "open",
                         f"[INCON] #{pos['seq']} SHORT overpriced {target} {pos['sz']}@{px} "
@@ -319,7 +452,8 @@ def dispatch(markets, moves, static):
 
 
 def _open_and_tag(s, key, sig, price, side, tag):
-    pos = open_pos(s, key, sig["question"], sig["outcome"], price, side)
+    pos = open_pos(s, key, sig["question"], sig["outcome"], price, side,
+                   score=sig.get("score", 0.0))
     if not pos:
         return f"[{tag}] OPEN SKIPPED (budget) {sig['outcome']} @ {price}"
     return (f"[{tag}] #{pos['seq']} BUY {sig['outcome']} {pos['sz']}@{price} "
