@@ -27,6 +27,9 @@ import json
 import os
 import sys
 import time
+import threading
+import urllib.request
+import urllib.parse
 
 from fetch_markets import fetch_markets
 import signal_engine as se
@@ -47,6 +50,97 @@ RAPID_THRESHOLDS = 1.0     # % change required for the SECOND consecutive move
 TRADE_DRYRUN_DEFAULT = True
 TRADE_SIZE = float(os.environ.get("TRADE_SIZE", "5"))
 TRADE_MAX_TRADE = float(os.environ.get("TRADE_MAX_TRADE", "50"))
+
+
+# --- Telegram Callback Handling (integrated into main poll loop) ---
+_callback_offset = 0
+
+
+def _check_telegram_callbacks():
+    """Check for and process Telegram callback queries (non-blocking)."""
+    global _callback_offset
+    env = nt.load_env()
+    token = env.get("TELEGRAM_TOKEN")
+    if not token:
+        return
+
+    url = f"https://api.telegram.org/bot{token}/getUpdates"
+    try:
+        params = {
+            "offset": _callback_offset,
+            "timeout": 0,  # non-blocking
+            "allowed_updates": json.dumps(["callback_query"])
+        }
+        req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+
+        if result.get("ok") and result.get("result"):
+            print(f"[callback] got {len(result['result'])} update(s), offset={_callback_offset}")
+        for update in result.get("result", []):
+            _callback_offset = update["update_id"] + 1
+            if "callback_query" in update:
+                print(f"[callback] processing callback: {update['callback_query'].get('data')}")
+                _handle_telegram_callback(update)
+    except Exception as e:
+        print(f"[callback] check error: {e}")
+
+
+def _handle_telegram_callback(update):
+    """Process a Telegram callback query and send response."""
+    try:
+        callback_query = update.get("callback_query", {})
+        data = callback_query.get("data", "")
+        message = callback_query.get("message", {})
+        chat_id = message.get("chat", {}).get("id")
+        callback_query_id = callback_query.get("id")
+
+        if not data or not chat_id:
+            return False
+
+        # Get response from strategies module
+        response_text = st.handle_callback(data)
+
+        # Answer the callback query (remove loading state)
+        _answer_callback(callback_query_id)
+
+        # Send the response as a new message
+        _send_callback_response(chat_id, response_text)
+        return True
+    except Exception as e:
+        print(f"[callback] error: {e}")
+        return False
+
+
+def _answer_callback(callback_query_id):
+    """Answer callback query to stop the loading spinner."""
+    env = nt.load_env()
+    token = env.get("TELEGRAM_TOKEN")
+    if not token:
+        return
+    url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
+    data = urllib.parse.urlencode({"callback_query_id": callback_query_id}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+    except Exception:
+        pass
+
+
+def _send_callback_response(chat_id, text):
+    """Send response message to chat."""
+    env = nt.load_env()
+    token = env.get("TELEGRAM_TOKEN")
+    if not token:
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": "true"}
+    data = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=10)
+    except Exception as e:
+        print(f"[callback] send failed: {e}")
 
 
 def load_baseline():
@@ -194,6 +288,10 @@ def main():
             cycle = f"[{n}]" if args.polls else "[loop]"
             print(f"{cycle} polling...", end=" ", flush=True)
             try:
+                # Check for Telegram callbacks before each poll
+                if args.telegram:
+                    _check_telegram_callbacks()
+
                 new, state = run_once(interval_state=state, log=True,
                                       move_thr=args.move_thr, telegram=args.telegram)
                 print(f"done. {len(new)} new signal(s)." if new else "quiet.")

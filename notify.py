@@ -180,8 +180,10 @@ def deliver(signals, console=True, to_file=True, webhook_url=None,
     return delivered
 
 
-def send_telegram(text, token=None, chat_id=None):
-    """Send `text` to a Telegram chat via the Bot API (uses urllib, no deps)."""
+def send_telegram(text, token=None, chat_id=None, reply_markup=None):
+    """Send `text` to a Telegram chat via the Bot API (uses urllib, no deps).
+    Optional `reply_markup`: dict for inline keyboard (e.g., {"inline_keyboard": [...]}).
+    """
     env = load_env()
     token = token or env.get("TELEGRAM_TOKEN")
     chat_id = chat_id or env.get("TELEGRAM_CHAT_ID")
@@ -189,11 +191,14 @@ def send_telegram(text, token=None, chat_id=None):
         print("  telegram: missing TELEGRAM_TOKEN / TELEGRAM_CHAT_ID (set in .env)")
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({
+    payload = {
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": "true",
-    }).encode("utf-8")
+    }
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup)
+    data = urllib.parse.urlencode(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:

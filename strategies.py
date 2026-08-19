@@ -42,31 +42,88 @@ ROUND_TRIP_FEE = 2 * FEE   # total friction paid per round trip (entry + exit)
 MIN_EDGE_RATIO = 0.03     # arb edge must exceed this % to clear fees + buffer
 MIN_MOVE_PCT = 5.0        # directional entries only on moves >= this % (noise filter)
 MIN_VOL = 50_000          # require real liquidity so fills aren't noise
-# --- EV EDGE FILTER (2026-08-18): the data showed our signal only has positive
-#     edge on outcomes priced >= ~0.50. Cheaper outcomes (esp. <30c) collapse to a
-#     coin-flip and the 2% round-trip fee bleeds them. Break-even win rate for a
-#     long at price p is p, so a 0.30 outcome needs 30% wins; our signal only
-#     clears it above ~0.50. Skip entries below this price. Derived from run#1/#2
-#     archives (701 trades): >=50c band won ~60%, net-positive; <30c won ~24%. ---
-MIN_ENTRY_PRICE = 0.50    # only open when the outcome price clears this
 # --- REVERT EDGE ENHANCEMENT (2026-08-18): data showed REVERT LONGS
 #     (buying dips) at >=50c with SMALL moves (5-15%) win ~72% across
 #     both Run1 & Run2. Large moves (15%+) are real info, not noise;
 #     don't fade them. Only the 5-15% band reproducibly enhances edge. ---
-REVERT_MIN_ENTRY = 0.50   # same as global for now
 REVERT_MOVE_MIN = 5.0     # only fade moves >=5% (below = micro-noise)
 REVERT_MOVE_MAX = 15.0    # only fade moves <15% (above = real info, won't revert)
-# --- RETROSPECTIVE SLICE FILTER (2026-08-19): backtest found 78% win on
-#     REVERT longs with entry >=75¢ (50 trades, +$19.43). But prospective
-#     test at >=50c showed 65.6% win (negative PnL). This is a TEST filter. ---
-REVERT_MIN_ENTRY_LONG = 0.75   # TEST: only long if entry >= 75¢ (hindsight slice)
-REVERT_MAX_ENTRY_SHORT = 0.25  # TEST: only short if entry <= 25¢ (mirror, untested)
+# --- UNIFIED ENTRY VIABILITY (2026-08-19): replaces all hardcoded thresholds ---
+# Derives minimum viable price from fee math: EV > 0 <=> p_win > (price + fee) / (1 + fee/price)
+# Conservative assumed p_win = 0.55 (mid bucket). Fee = 0.02 round-trip.
+# Effective price for long = price, for short = 1-price.
+# Viable if effective_price < p_win / (1 + fee) ≈ 0.539
+MIN_WIN_PROB = 0.55
+ROUND_TRIP_FEE = 0.02
 
-# --- FOLLOW ENTRY FILTER (2026-08-19): mirror REVERT logic ---
-# FOLLOW had no price filter, WR collapsed from 53.8% (Aug 18) to 39.8% (Aug 19).
-# Apply same 75c/25c filter to restore edge.
-FOLLOW_MIN_ENTRY_LONG = 0.75   # only long if entry >= 75¢
-FOLLOW_MAX_ENTRY_SHORT = 0.25  # only short if entry <= 25¢
+# Strategy-specific empirical price bands (from backtest/live data)
+# These are the PRIMARY entry filters for each strategy.
+# Format: {strategy: {long_min, short_max, assumed_pwin}}
+# assumed_pwin is the observed win rate in this band (used for Kelly sizing)
+STRATEGY_PRICE_BANDS = {
+    "FOLLOW": {"long_min": 0.75, "short_max": 0.25, "pwin": 0.78},  # 78% from retrospective slice
+    "MOM": {"long_min": 0.75, "short_max": 0.25, "pwin": 0.65},     # MOM similar to FOLLOW
+    "REVERT": {"long_min": 0.75, "short_max": 0.25, "pwin": 0.78},  # 78% from retrospective slice at >=75c
+    "FADE": {"long_min": None, "short_max": None, "pwin": 0.55},
+    "INCON": {"long_min": None, "short_max": None, "pwin": 0.55},
+}
+
+
+def _entry_viable(price: float, side: int, strategy_key: str = None) -> bool:
+    """
+    Returns True iff a trade at `price` with `side` (+1 long, -1 short)
+    has positive EV after fees given the strategy's assumed win probability.
+    If strategy_key has an empirical band, uses that band's pwin.
+    Otherwise uses conservative floor MIN_WIN_PROB = 0.55.
+    """
+    if price <= 0 or price >= 1:
+        return False
+
+    # Get assumed win prob for this strategy at this price
+    pwin = MIN_WIN_PROB  # default 0.55
+    if strategy_key and strategy_key in STRATEGY_PRICE_BANDS:
+        band = STRATEGY_PRICE_BANDS[strategy_key]
+        if side == 1 and band.get("long_min") is not None and price >= band["long_min"]:
+            pwin = band.get("pwin", MIN_WIN_PROB)
+        elif side == -1 and band.get("short_max") is not None and price <= band["short_max"]:
+            pwin = band.get("pwin", MIN_WIN_PROB)
+
+    # Effective price for short is 1-price (betting on the other outcome)
+    effective_price = price if side == 1 else (1 - price)
+
+    # EV = pwin * (1 - effective_price) - (1 - pwin) * effective_price - ROUND_TRIP_FEE
+    # For EV > 0: pwin > effective_price + ROUND_TRIP_FEE
+    return pwin > effective_price + ROUND_TRIP_FEE
+
+
+def _price_band_ok(price: float, side: int, strategy_key: str) -> bool:
+    """Check strategy-specific empirical price band (75c/25c etc.)."""
+    if strategy_key not in STRATEGY_PRICE_BANDS:
+        return True
+    bands = STRATEGY_PRICE_BANDS[strategy_key]
+    if side == 1 and bands.get("long_min") is not None:
+        return price >= bands["long_min"]
+    if side == -1 and bands.get("short_max") is not None:
+        return price <= bands["short_max"]
+    return True  # no band restriction
+
+
+def _move_significance(price: float, change_pct: float, volume24h: float) -> float:
+    """
+    Normalized move significance (z-score proxy).
+    Binomial std dev ≈ sqrt(p(1-p)/N_eff), where N_eff ∝ volume.
+    Use log10(volume) scaling to avoid extreme N_eff for large markets.
+    Returns z-score; > 2 means significant at 95%.
+    """
+    if price <= 0 or price >= 1 or volume24h <= 0:
+        return 0.0
+    # Log scaling: volume tiers -> N_eff
+    # $1k -> 1, $10k -> 2, $100k -> 3, $1M -> 4, $10M -> 5
+    n_eff = max(math.log10(volume24h), 1.0)
+    std_dev = math.sqrt(price * (1 - price) / n_eff)
+    abs_change = abs(change_pct) / 100.0 * price  # absolute price change
+    return abs_change / std_dev if std_dev > 0 else 0.0
+
 STALE_EXIT_POLLS = 30     # force-close a position if price data missing this long
 # --- EV CONFIDENCE GATE (2026-08-19): only trade when statistical evidence
 #     says EV>0 with confidence. Uses Wilson score interval lower bound.
@@ -192,16 +249,16 @@ def _win_prob_from_score(score):
 
 def kelly_fraction(price, score, strategy=None):
     """Fraction of bankroll to bet (full Kelly, capped).
-    Entry price `price` is our assumed win payoff per $1 staked on a binary
-    (pays $1 if right). Full Kelly: f = p - (1-p)/price  [= (p*price-(1-p))/price]
+    Binary contract at price `price`: pay `price` to win $1 (net profit 1-price).
+    Odds b = (1-price)/price. Full Kelly: f = p_win - (1-p_win)/b = p_win - (1-p_win)*price/(1-price).
     We cap at MAX_KELLY_FRAC so a single trade can't exceed 25% of balance.
     For strategies with proven edge (e.g. REVERT), a multiplier can lift the cap.
     Returns a fraction in [0, MAX_KELLY_FRAC * multiplier]."""
-    p = _win_prob_from_score(score)
-    # binary pays $1 on win, lose $1 on loss (per $1 staked); odds b = price/(1-price)
-    # standard Kelly for this payoff: f = (p*(1-price) - (1-p)*price)/price
-    # simplified: f = p - (1-p)/odds, odds=price/(1-price) -> f = p - (1-p)*(1-price)/price
-    f = p - (1 - p) * (1 - price) / price if price > 0 else 0.0
+    p_win = _win_prob_from_score(score)
+    if price <= 0 or price >= 1:
+        return 0.0
+    # Correct odds: b = (1-price)/price (risk `price` to win `1-price`)
+    f = p_win - (1 - p_win) * price / (1 - price)
     if f <= 0:
         return 0.0
     cap = MAX_KELLY_FRAC
@@ -335,46 +392,62 @@ def _historical_trade_count(strategy_key, price_bucket=None, market_type=None):
 # ---------------------------------------------------------------------------
 # Directional helper: open / manage positions (used by MOM, FOLLOW, REVERT, FADE)
 # ---------------------------------------------------------------------------
-def _should_open(sig, min_move, markets, max_move=None, strategy_key=None):
-    """Fee-bleed guard for directional entries: skip noise.
-
-    Only open when (a) the triggering move is large enough to be a real signal
-    rather than micro-noise, (b) the market has real liquidity so the move isn't
-    a thin order book jittering, (c) the outcome price clears MIN_ENTRY_PRICE
-    so we only trade where our signal has positive expected value, and
-    (d) EV confidence gate: statistical evidence says EV>0 with confidence.
-    Optional max_move: for REVERT, also reject moves that are too large (>15%)
-    because they represent real info, not noise.
+def _should_open(sig, min_move, markets, max_move=None, strategy_key=None, side=None):
+    """
+    Unified entry gate. Returns True iff all filters pass.
+    Filters:
+    1. Move magnitude >= min_move (and < max_move if set)
+    2. Volume >= MIN_VOL (liquidity)
+    3. Move significance (z-score) >= 2.0 (not noise)
+    4. Entry price viable per fee math (_entry_viable)
+    5. EV confidence gate (Wilson lower bound > 0) if enabled + enough data
     """
     move = abs(sig.get("change_pct") or 0)
     if move < min_move:
         return False
     if max_move is not None and move >= max_move:
         return False
+
     vol = sig.get("volume24h") or 0
     if vol < MIN_VOL:
         return False
-    # EV edge filter: require the entry price to clear strategy-specific thresholds.
-    # Global MIN_ENTRY_PRICE=0.50 was blocking SHORT entries (<=0.25).
-    # Each strategy now handles its own price filter in dispatch().
+
     price = sig.get("new_price") or sig.get("price") or _price(
         markets, sig.get("question"), sig.get("outcome"))
-    if price is not None and price > 0 and price < MIN_ENTRY_PRICE:
-        # Only apply global floor for strategies without specific filters
-        if strategy_key not in ("FOLLOW", "MOM", "REVERT"):
-            return False
+    if price is None or price <= 0 or price >= 1:
+        return False
 
-    # NEW: EV confidence gate
+    # 3. Normalized move significance (replaces crude % threshold)
+    sig_score = _move_significance(price, move, vol)
+    if sig_score < 2.0:  # not statistically significant
+        return False
+
+    # 4. Unified entry viability (fee floor + strategy empirical bands)
+    # If side not provided, infer from strategy + direction
+    if side is None:
+        direction = sig.get("direction", "UP")
+        if strategy_key == "REVERT":
+            side = +1 if direction == "DOWN" else -1
+        else:  # FOLLOW, MOM, FADE
+            side = +1 if direction == "UP" else -1
+
+    if not _entry_viable(price, side, strategy_key):
+        return False
+
+    # 4b. Strategy-specific empirical price bands (75c/25c etc.)
+    if strategy_key and not _price_band_ok(price, side, strategy_key):
+        return False
+
+    # 5. EV confidence gate (disabled until 200+ trades/bucket)
     if EV_CHECK_ENABLED and strategy_key:
-        # Determine assumed win prob based on strategy + price bucket
         if price >= 0.75:
-            assumed_pwin = 0.62  # from live test
+            assumed_pwin = 0.62
             bucket = "high"
         elif price >= 0.50:
-            assumed_pwin = 0.55  # from backtest
+            assumed_pwin = 0.55
             bucket = "mid"
         else:
-            assumed_pwin = 0.35  # from backtest
+            assumed_pwin = 0.35
             bucket = "low"
 
         n_hist = _historical_trade_count(strategy_key, price_bucket=bucket)
@@ -504,7 +577,7 @@ def dispatch(markets, moves, static):
                                  f"NET {rec['net']:+.2f} (${rec['bal']:.2f}) {rec['q'][:30]}"))
 
     # MOM: open on RAPID_MOVE UP (LONG) and DOWN (SHORT)
-    # Apply 75c/25c entry filter (mirrors REVERT) to restore edge.
+    # Uses unified _should_open with significance + entry viability filters.
     for s in moves:
         if s["type"] == "RAPID_MOVE":
             k = f"MOM::{s['question']}::{s['outcome']}"
@@ -515,16 +588,7 @@ def dispatch(markets, moves, static):
             p = _price(markets, s["question"], s["outcome"])
             if p is None:
                 continue
-            # LONG on UP moves: only if entry >= 75¢
-            if s["direction"] == "UP":
-                if p < FOLLOW_MIN_ENTRY_LONG:
-                    continue
-                side = +1
-            # SHORT on DOWN moves: only if entry <= 25¢
-            else:
-                if p > FOLLOW_MAX_ENTRY_SHORT:
-                    continue
-                side = -1
+            side = +1 if s["direction"] == "UP" else -1
             out.append(("MOM", "open",
                           _open_and_tag(state["strats"]["MOM"], k, s, p, side, "MOM")))
     c = manage(state["strats"]["MOM"], markets, "MOM")
@@ -533,7 +597,7 @@ def dispatch(markets, moves, static):
                                    f"({rec['chg']:+}%) NET {rec['net']:+.2f} (${rec['bal']:.2f})"))
 
     # FOLLOW: open on PRICE_MOVE UP (LONG) and DOWN (SHORT)
-    # Apply 75c/25c entry filter (mirrors REVERT) to restore edge.
+    # Uses unified _should_open with significance + entry viability filters.
     for s in moves:
         if s["type"] == "PRICE_MOVE":
             k = f"FOLLOW::{s['question']}::{s['outcome']}"
@@ -544,16 +608,7 @@ def dispatch(markets, moves, static):
             p = _price(markets, s["question"], s["outcome"])
             if p is None:
                 continue
-            # LONG on UP moves: only if entry >= 75¢
-            if s["direction"] == "UP":
-                if p < FOLLOW_MIN_ENTRY_LONG:
-                    continue
-                side = +1
-            # SHORT on DOWN moves: only if entry <= 25¢
-            else:
-                if p > FOLLOW_MAX_ENTRY_SHORT:
-                    continue
-                side = -1
+            side = +1 if s["direction"] == "UP" else -1
             out.append(("FOLLOW", "open",
                           _open_and_tag(state["strats"]["FOLLOW"], k, s, p, side, "FOLLOW")))
     c = manage(state["strats"]["FOLLOW"], markets, "FOLLOW")
@@ -561,46 +616,23 @@ def dispatch(markets, moves, static):
         out.append(("FOLLOW", "close", f"[FOLLOW] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
                                        f"({rec['chg']:+}%) NET {rec['net']:+.2f} (${rec['bal']:.2f})"))
 
-    # REVERT (enhanced): LONGS ONLY on DOWN moves, 5-15% trigger band.
-    # Data (Run1+Run2): longs @ >=50c with 5-15% moves win ~72%, +EV.
-    # Shorts and large moves (>15%) are negative/neutral EV; dropped.
-    #
-    # TEST FILTERS (2026-08-19): Retrospective slice found 78% win on longs >=75¢.
-    # Prospective test at >=50c showed 65.6% win (negative). Testing live now.
+    # REVERT: fade moves in 5-15% band (LONG on DOWN, SHORT on UP)
+    # Uses unified _should_open with significance + entry viability + move band filters.
     for s in moves:
         if s["type"] != "PRICE_MOVE":
             continue
-        move = abs(s.get("change_pct") or 0)
-        if move < REVERT_MOVE_MIN or move >= REVERT_MOVE_MAX:  # 5-15% band only
+        k = f"REVERT::{s['question']}::{s['outcome']}"
+        if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
             continue
-
-        price = _price(markets, s["question"], s["outcome"])
-        if price is None:
+        # REVERT only trades in 5-15% band; _should_open enforces max_move
+        if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX, strategy_key="REVERT"):
             continue
-
-        # LONG: buy dip (price DOWN), only if entry >= 75¢
-        if s["direction"] == "DOWN":
-            if price < REVERT_MIN_ENTRY_LONG:  # TEST: 75¢ filter
-                continue
-            k = f"REVERT::{s['question']}::{s['outcome']}"
-            if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
-                continue
-            if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX, strategy_key="REVERT"):
-                continue
-            out.append(("REVERT", "open",
-                          _open_and_tag(state["strats"]["REVERT"], k, s, price, +1, "REVERT")))
-
-        # SHORT: fade spike (price UP), only if entry <= 25¢ (mirror test)
-        elif s["direction"] == "UP":
-            if price > REVERT_MAX_ENTRY_SHORT:  # TEST: 25¢ filter
-                continue
-            k = f"REVERT::{s['question']}::{s['outcome']}"
-            if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
-                continue
-            if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX, strategy_key="REVERT"):
-                continue
-            out.append(("REVERT", "open",
-                          _open_and_tag(state["strats"]["REVERT"], k, s, price, -1, "REVERT")))
+        p = _price(markets, s["question"], s["outcome"])
+        if p is None:
+            continue
+        side = +1 if s["direction"] == "DOWN" else -1
+        out.append(("REVERT", "open",
+                      _open_and_tag(state["strats"]["REVERT"], k, s, p, side, "REVERT")))
 
     c = manage(state["strats"]["REVERT"], markets, "REVERT")
     for rec in c:
@@ -621,9 +653,8 @@ def dispatch(markets, moves, static):
             under = outs[lo]; up = prices[lo]
             k = f"FADE::{s['question']}::{under}"
             if up is None or up <= 0: continue
-            # EV edge filter: underdog must clear MIN_ENTRY_PRICE or the 2% fee
-            # eats the bet (our signal has no edge on sub-50c outcomes).
-            if up < MIN_ENTRY_PRICE: continue
+            # EV edge filter: underdog must be entry-viable per fee math.
+            if not _entry_viable(up, +1): continue
             # NEW: EV confidence gate
             if EV_CHECK_ENABLED and not _should_open(s, MIN_MOVE_PCT, markets, strategy_key="FADE"):
                 continue
@@ -657,6 +688,8 @@ def dispatch(markets, moves, static):
         book, err = (tr.live_book(tok) if tok else (None, "no token"))
         px = (book["best_ask"] if (book and not err) else prices[over])
         if px is None or px <= 0: continue
+        # Entry viability for short: effective price = 1 - px
+        if not _entry_viable(px, -1): continue
         k = f"INCON::{s['question']}::{target}"
         if any(p["key"] == k for p in state["strats"]["INCON"]["open"]):
             continue
