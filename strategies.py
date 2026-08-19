@@ -262,7 +262,7 @@ def run_arb(s, sigs):
 # ---------------------------------------------------------------------------
 # Directional helper: open / manage positions (used by MOM, FOLLOW, REVERT, FADE)
 # ---------------------------------------------------------------------------
-def _should_open(sig, min_move, markets):
+def _should_open(sig, min_move, markets, max_move=None):
     """Fee-bleed guard for directional entries: skip noise.
 
     Only open when (a) the triggering move is large enough to be a real signal
@@ -270,9 +270,13 @@ def _should_open(sig, min_move, markets):
     a thin order book jittering, and (c) the outcome price clears MIN_ENTRY_PRICE
     so we only trade where our signal has positive expected value (the 2% fee
     kills edges on cheap outcomes).
+    Optional max_move: for REVERT, also reject moves that are too large (>15%)
+    because they represent real info, not noise.
     """
     move = abs(sig.get("change_pct") or 0)
     if move < min_move:
+        return False
+    if max_move is not None and move >= max_move:
         return False
     vol = sig.get("volume24h") or 0
     if vol < MIN_VOL:
@@ -352,7 +356,7 @@ def manage(s, markets, strat_key):
                        "strategy": pos.get("strategy", strat_key),
                        "note": "stale-exit (no price)"}
                 s["trades"].append(rec)
-                closed.append({"seq": pos["seq"], "stale": True})
+                closed.append(rec)  # pass full record so dispatch has all keys
                 continue
             still.append(pos); continue
         chg = (price - pos["entry"]) / pos["entry"] * pos["side"]
@@ -450,7 +454,7 @@ def dispatch(markets, moves, static):
         k = f"REVERT::{s['question']}::{s['outcome']}"
         if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
             continue
-        if not _should_open(s, REVERT_MOVE_MIN, markets):
+        if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX):
             continue
         p = _price(markets, s["question"], s["outcome"])
         if p: out.append(("REVERT", "open",
