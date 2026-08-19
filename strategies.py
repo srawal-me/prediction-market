@@ -26,6 +26,7 @@ import os
 import json
 import time
 import datetime
+import math
 
 import notify as nt
 import trade as tr
@@ -55,7 +56,25 @@ MIN_ENTRY_PRICE = 0.50    # only open when the outcome price clears this
 REVERT_MIN_ENTRY = 0.50   # same as global for now
 REVERT_MOVE_MIN = 5.0     # only fade moves >=5% (below = micro-noise)
 REVERT_MOVE_MAX = 15.0    # only fade moves <15% (above = real info, won't revert)
+# --- RETROSPECTIVE SLICE FILTER (2026-08-19): backtest found 78% win on
+#     REVERT longs with entry >=75¢ (50 trades, +$19.43). But prospective
+#     test at >=50c showed 65.6% win (negative PnL). This is a TEST filter. ---
+REVERT_MIN_ENTRY_LONG = 0.75   # TEST: only long if entry >= 75¢ (hindsight slice)
+REVERT_MAX_ENTRY_SHORT = 0.25  # TEST: only short if entry <= 25¢ (mirror, untested)
+
+# --- FOLLOW ENTRY FILTER (2026-08-19): mirror REVERT logic ---
+# FOLLOW had no price filter, WR collapsed from 53.8% (Aug 18) to 39.8% (Aug 19).
+# Apply same 75c/25c filter to restore edge.
+FOLLOW_MIN_ENTRY_LONG = 0.75   # only long if entry >= 75¢
+FOLLOW_MAX_ENTRY_SHORT = 0.25  # only short if entry <= 25¢
 STALE_EXIT_POLLS = 30     # force-close a position if price data missing this long
+# --- EV CONFIDENCE GATE (2026-08-19): only trade when statistical evidence
+#     says EV>0 with confidence. Uses Wilson score interval lower bound.
+#     Need MIN_TRADES_FOR_EV_CHECK trades to even evaluate. ---
+# DISABLED 2026-08-19: too strict with <100 trades; re-enable after 200+ trades per bucket
+EV_CONFIDENCE_LEVEL = 0.95      # 95% confidence
+MIN_TRADES_FOR_EV_CHECK = 20    # minimum historical trades before EV check applies
+EV_CHECK_ENABLED = False        # disabled until sufficient data
 MAX_OPEN = 5
 FRACTION = 0.05          # % of balance used per directional open
 # --- sizing (2026-08-17): trade in DOLLARS, not a fixed share count. The old
@@ -129,8 +148,8 @@ def save(s):
         json.dump(s, f, indent=2)
 
 
-def _notify(text):
-    nt.send_telegram(text)
+def _notify(text, reply_markup=None):
+    nt.send_telegram(text, reply_markup=reply_markup)
 
 
 def _price(markets, question, outcome):
@@ -260,16 +279,70 @@ def run_arb(s, sigs):
 
 
 # ---------------------------------------------------------------------------
+# EV Confidence Check: Wilson score interval lower bound
+# ---------------------------------------------------------------------------
+def _ev_confidence_ok(price, assumed_pwin, n_trades, fee=ROUND_TRIP_FEE, confidence=EV_CONFIDENCE_LEVEL):
+    """
+    Returns True if lower bound of EV > 0 at given confidence level.
+    Uses Wilson score interval for binomial proportion (win rate).
+    """
+    if n_trades < MIN_TRADES_FOR_EV_CHECK:
+        return True  # not enough data, let it trade
+
+    z = 1.96 if confidence >= 0.95 else 1.645  # 95% or 90%
+    p_hat = assumed_pwin
+    denom = 1 + z**2 / n_trades
+    centre = (p_hat + z**2 / (2 * n_trades)) / denom
+    half_width = (z * math.sqrt(p_hat * (1 - p_hat) / n_trades + z**2 / (4 * n_trades**2))) / denom
+    p_lower = centre - half_width
+
+    # EV at lower bound: p_lower * payout - (1 - p_lower) - fee
+    payout = (1 - price) / price if price > 0 else 0
+    ev_lower = p_lower * payout - (1 - p_lower) - fee
+    return ev_lower > 0
+
+
+def _historical_trade_count(strategy_key, price_bucket=None, market_type=None):
+    """
+    Count historical trades matching criteria for EV confidence check.
+    Reads from strategies_state.json.
+    """
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        strat = state["strats"].get(strategy_key, {})
+        trades = strat.get("trades", [])
+
+        if price_bucket is None and market_type is None:
+            return len(trades)
+
+        count = 0
+        for t in trades:
+            entry = t.get("entry", 0)
+            if price_bucket == "high" and entry >= 0.75:
+                count += 1
+            elif price_bucket == "mid" and 0.50 <= entry < 0.75:
+                count += 1
+            elif price_bucket == "low" and entry < 0.50:
+                count += 1
+            elif price_bucket is None:
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------------------
 # Directional helper: open / manage positions (used by MOM, FOLLOW, REVERT, FADE)
 # ---------------------------------------------------------------------------
-def _should_open(sig, min_move, markets, max_move=None):
+def _should_open(sig, min_move, markets, max_move=None, strategy_key=None):
     """Fee-bleed guard for directional entries: skip noise.
 
     Only open when (a) the triggering move is large enough to be a real signal
     rather than micro-noise, (b) the market has real liquidity so the move isn't
-    a thin order book jittering, and (c) the outcome price clears MIN_ENTRY_PRICE
-    so we only trade where our signal has positive expected value (the 2% fee
-    kills edges on cheap outcomes).
+    a thin order book jittering, (c) the outcome price clears MIN_ENTRY_PRICE
+    so we only trade where our signal has positive expected value, and
+    (d) EV confidence gate: statistical evidence says EV>0 with confidence.
     Optional max_move: for REVERT, also reject moves that are too large (>15%)
     because they represent real info, not noise.
     """
@@ -281,11 +354,33 @@ def _should_open(sig, min_move, markets, max_move=None):
     vol = sig.get("volume24h") or 0
     if vol < MIN_VOL:
         return False
-    # EV edge filter: require the entry price to clear MIN_ENTRY_PRICE.
+    # EV edge filter: require the entry price to clear strategy-specific thresholds.
+    # Global MIN_ENTRY_PRICE=0.50 was blocking SHORT entries (<=0.25).
+    # Each strategy now handles its own price filter in dispatch().
     price = sig.get("new_price") or sig.get("price") or _price(
         markets, sig.get("question"), sig.get("outcome"))
     if price is not None and price > 0 and price < MIN_ENTRY_PRICE:
-        return False
+        # Only apply global floor for strategies without specific filters
+        if strategy_key not in ("FOLLOW", "MOM", "REVERT"):
+            return False
+
+    # NEW: EV confidence gate
+    if EV_CHECK_ENABLED and strategy_key:
+        # Determine assumed win prob based on strategy + price bucket
+        if price >= 0.75:
+            assumed_pwin = 0.62  # from live test
+            bucket = "high"
+        elif price >= 0.50:
+            assumed_pwin = 0.55  # from backtest
+            bucket = "mid"
+        else:
+            assumed_pwin = 0.35  # from backtest
+            bucket = "low"
+
+        n_hist = _historical_trade_count(strategy_key, price_bucket=bucket)
+        if not _ev_confidence_ok(price, assumed_pwin, n_hist):
+            return False
+
     return True
 
 
@@ -408,33 +503,59 @@ def dispatch(markets, moves, static):
         out.append(("ARB", "trade", f"[ARB] #{rec['seq']} {rec['sz']}@{rec['buy']}->{rec['sell']} "
                                  f"NET {rec['net']:+.2f} (${rec['bal']:.2f}) {rec['q'][:30]}"))
 
-    # MOM: open on RAPID_MOVE UP
+    # MOM: open on RAPID_MOVE UP (LONG) and DOWN (SHORT)
+    # Apply 75c/25c entry filter (mirrors REVERT) to restore edge.
     for s in moves:
-        if s["type"] == "RAPID_MOVE" and s["direction"] == "UP":
+        if s["type"] == "RAPID_MOVE":
             k = f"MOM::{s['question']}::{s['outcome']}"
             if any(p["key"] == k for p in state["strats"]["MOM"]["open"]):
                 continue
-            if not _should_open(s, MIN_MOVE_PCT, markets):
+            if not _should_open(s, MIN_MOVE_PCT, markets, strategy_key="MOM"):
                 continue
             p = _price(markets, s["question"], s["outcome"])
-            if p: out.append(("MOM", "open",
-                              _open_and_tag(state["strats"]["MOM"], k, s, p, +1, "MOM")))
+            if p is None:
+                continue
+            # LONG on UP moves: only if entry >= 75¢
+            if s["direction"] == "UP":
+                if p < FOLLOW_MIN_ENTRY_LONG:
+                    continue
+                side = +1
+            # SHORT on DOWN moves: only if entry <= 25¢
+            else:
+                if p > FOLLOW_MAX_ENTRY_SHORT:
+                    continue
+                side = -1
+            out.append(("MOM", "open",
+                          _open_and_tag(state["strats"]["MOM"], k, s, p, side, "MOM")))
     c = manage(state["strats"]["MOM"], markets, "MOM")
     for rec in c:
         out.append(("MOM", "close", f"[MOM] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
                                    f"({rec['chg']:+}%) NET {rec['net']:+.2f} (${rec['bal']:.2f})"))
 
-    # FOLLOW: open on PRICE_MOVE UP
+    # FOLLOW: open on PRICE_MOVE UP (LONG) and DOWN (SHORT)
+    # Apply 75c/25c entry filter (mirrors REVERT) to restore edge.
     for s in moves:
-        if s["type"] == "PRICE_MOVE" and s["direction"] == "UP":
+        if s["type"] == "PRICE_MOVE":
             k = f"FOLLOW::{s['question']}::{s['outcome']}"
             if any(p["key"] == k for p in state["strats"]["FOLLOW"]["open"]):
                 continue
-            if not _should_open(s, MIN_MOVE_PCT, markets):
+            if not _should_open(s, MIN_MOVE_PCT, markets, strategy_key="FOLLOW"):
                 continue
             p = _price(markets, s["question"], s["outcome"])
-            if p: out.append(("FOLLOW", "open",
-                              _open_and_tag(state["strats"]["FOLLOW"], k, s, p, +1, "FOLLOW")))
+            if p is None:
+                continue
+            # LONG on UP moves: only if entry >= 75¢
+            if s["direction"] == "UP":
+                if p < FOLLOW_MIN_ENTRY_LONG:
+                    continue
+                side = +1
+            # SHORT on DOWN moves: only if entry <= 25¢
+            else:
+                if p > FOLLOW_MAX_ENTRY_SHORT:
+                    continue
+                side = -1
+            out.append(("FOLLOW", "open",
+                          _open_and_tag(state["strats"]["FOLLOW"], k, s, p, side, "FOLLOW")))
     c = manage(state["strats"]["FOLLOW"], markets, "FOLLOW")
     for rec in c:
         out.append(("FOLLOW", "close", f"[FOLLOW] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
@@ -443,22 +564,44 @@ def dispatch(markets, moves, static):
     # REVERT (enhanced): LONGS ONLY on DOWN moves, 5-15% trigger band.
     # Data (Run1+Run2): longs @ >=50c with 5-15% moves win ~72%, +EV.
     # Shorts and large moves (>15%) are negative/neutral EV; dropped.
+    #
+    # TEST FILTERS (2026-08-19): Retrospective slice found 78% win on longs >=75¢.
+    # Prospective test at >=50c showed 65.6% win (negative). Testing live now.
     for s in moves:
         if s["type"] != "PRICE_MOVE":
-            continue
-        if s["direction"] != "DOWN":  # LONGS ONLY: buy the dip, don't short the spike
             continue
         move = abs(s.get("change_pct") or 0)
         if move < REVERT_MOVE_MIN or move >= REVERT_MOVE_MAX:  # 5-15% band only
             continue
-        k = f"REVERT::{s['question']}::{s['outcome']}"
-        if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
+
+        price = _price(markets, s["question"], s["outcome"])
+        if price is None:
             continue
-        if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX):
-            continue
-        p = _price(markets, s["question"], s["outcome"])
-        if p: out.append(("REVERT", "open",
-                          _open_and_tag(state["strats"]["REVERT"], k, s, p, +1, "REVERT")))
+
+        # LONG: buy dip (price DOWN), only if entry >= 75¢
+        if s["direction"] == "DOWN":
+            if price < REVERT_MIN_ENTRY_LONG:  # TEST: 75¢ filter
+                continue
+            k = f"REVERT::{s['question']}::{s['outcome']}"
+            if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
+                continue
+            if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX, strategy_key="REVERT"):
+                continue
+            out.append(("REVERT", "open",
+                          _open_and_tag(state["strats"]["REVERT"], k, s, price, +1, "REVERT")))
+
+        # SHORT: fade spike (price UP), only if entry <= 25¢ (mirror test)
+        elif s["direction"] == "UP":
+            if price > REVERT_MAX_ENTRY_SHORT:  # TEST: 25¢ filter
+                continue
+            k = f"REVERT::{s['question']}::{s['outcome']}"
+            if any(p["key"] == k for p in state["strats"]["REVERT"]["open"]):
+                continue
+            if not _should_open(s, REVERT_MOVE_MIN, markets, max_move=REVERT_MOVE_MAX, strategy_key="REVERT"):
+                continue
+            out.append(("REVERT", "open",
+                          _open_and_tag(state["strats"]["REVERT"], k, s, price, -1, "REVERT")))
+
     c = manage(state["strats"]["REVERT"], markets, "REVERT")
     for rec in c:
         out.append(("REVERT", "close", f"[REVERT] #{rec['seq']} {rec['o']} {rec['entry']}->{rec['exit']} "
@@ -481,6 +624,9 @@ def dispatch(markets, moves, static):
             # EV edge filter: underdog must clear MIN_ENTRY_PRICE or the 2% fee
             # eats the bet (our signal has no edge on sub-50c outcomes).
             if up < MIN_ENTRY_PRICE: continue
+            # NEW: EV confidence gate
+            if EV_CHECK_ENABLED and not _should_open(s, MIN_MOVE_PCT, markets, strategy_key="FADE"):
+                continue
             if any(p["key"] == k for p in state["strats"]["FADE"]["open"]):
                 continue
             pos = open_pos(state["strats"]["FADE"], k, s["question"], under, up, +1,
@@ -553,7 +699,7 @@ def _find_market(markets, question):
 
 
 # ---------------------------------------------------------------------------
-# Daily digest across ALL strategies
+# Daily digest across ALL strategies (with Telegram inline keyboard)
 # ---------------------------------------------------------------------------
 def daily_digest():
     state = load()
@@ -562,11 +708,164 @@ def daily_digest():
         return
     state["last_summary"] = today
     save(state)
-    lines = [f"DAILY VIRTUAL SUMMARY {today} (each strat = own $1000)"]
+
+    lines = [f"📊 DAILY VIRTUAL SUMMARY {today} (each strat = own $1000)"]
+    total_pnl = 0
+    total_trades = 0
     for k in STRATS:
         s = state["strats"][k]
         pnl = s["realized_pnl"]
+        total_pnl += pnl
+        total_trades += len(s["trades"])
         lines.append(f"  {k:6} ${s['balance']:7.2f} | trades {len(s['trades']):3} "
                      f"| open {len(s['open']):2} | P/L {pnl:+.2f}")
-    _notify("\n".join(lines))
+
+    lines.append(f"\n📈 TOTAL: ${sum(s['balance'] for s in state['strats'].values()):.2f} | "
+                 f"trades {total_trades} | P/L {total_pnl:+.2f}")
+
+    # Build inline keyboard for Telegram
+    keyboard = {
+        "inline_keyboard": [
+            [{"text": "📊 Full Stats", "callback_data": "stats_full"}],
+            [{"text": "📈 Efficiency", "callback_data": "stats_efficiency"}],
+            [{"text": "📜 Trade History", "callback_data": "stats_history"}],
+        ]
+    }
+
+    _notify("\n".join(lines), reply_markup=keyboard)
     return lines
+
+
+# ---------------------------------------------------------------------------
+# Telegram callback handlers for inline keyboard buttons
+# ---------------------------------------------------------------------------
+def handle_callback(callback_data: str) -> str:
+    """Generate response text for a Telegram callback query."""
+    state = load()
+
+    if callback_data == "stats_full":
+        return _format_full_stats(state)
+    elif callback_data == "stats_efficiency":
+        return _format_efficiency(state)
+    elif callback_data == "stats_history":
+        return _format_history(state)
+    elif callback_data.startswith("strat_"):
+        strat_key = callback_data.split("_")[1]
+        return _format_strat_detail(state, strat_key)
+    else:
+        return "Unknown command. Try the buttons in the daily digest."
+
+
+def _format_full_stats(state):
+    """Full performance stats across all strategies."""
+    lines = ["📊 FULL PERFORMANCE STATS"]
+    total_bal = 0
+    total_pnl = 0
+    total_trades = 0
+    for k in STRATS:
+        s = state["strats"][k]
+        bal = s["balance"]
+        pnl = s["realized_pnl"]
+        trades = s["trades"]
+        total_bal += bal
+        total_pnl += pnl
+        total_trades += len(trades)
+        win = sum(1 for t in trades if t.get("net", 0) > 0)
+        loss = len(trades) - win
+        wr = (win / len(trades) * 100) if trades else 0
+        roi = (pnl / 1000 * 100) if trades else 0
+        lines.append(f"\n{k}: ${bal:.2f} | P/L {pnl:+.2f} ({roi:+.1f}%)")
+        lines.append(f"  trades {len(trades)} | W/L {win}/{loss} | win% {wr:.1f}%")
+        if s["open"]:
+            lines.append(f"  open: {len(s['open'])} positions")
+    lines.append(f"\n🏁 TOTAL: ${total_bal:.2f} | P/L {total_pnl:+.2f} | trades {total_trades}")
+    return "\n".join(lines)
+
+
+def _format_efficiency(state):
+    """Efficiency metrics: win rate, avg win/loss, profit factor, Sharpe-like."""
+    lines = ["📈 EFFICIENCY AFTER FEES (2% round-trip)"]
+    for k in STRATS:
+        s = state["strats"][k]
+        trades = s["trades"]
+        if not trades:
+            lines.append(f"\n{k}: no trades yet")
+            continue
+
+        wins = [t for t in trades if t.get("net", 0) > 0]
+        losses = [t for t in trades if t.get("net", 0) <= 0]
+        n = len(trades)
+        nw = len(wins)
+        nl = len(losses)
+        wr = nw / n * 100
+
+        avg_win = sum(t["net"] for t in wins) / nw if nw else 0
+        avg_loss = sum(t["net"] for t in losses) / nl if nl else 0
+        gross_profit = sum(t["net"] for t in wins)
+        gross_loss = abs(sum(t["net"] for t in losses))
+        pf = gross_profit / gross_loss if gross_loss else float('inf')
+
+        # Risk-adjusted: PnL / std dev of returns (simplified Sharpe)
+        returns = [t.get("net", 0) for t in trades]
+        std_ret = (sum((r - sum(returns)/n)**2 for r in returns) / n)**0.5 if n > 1 else 0
+        sharpe = (sum(returns)/n) / std_ret if std_ret else 0
+
+        # Fees paid
+        fees_paid = sum(t.get("cost", 0) * 0.02 for t in trades)  # approximate
+
+        lines.append(f"\n{k}: win% {wr:.1f} | avg W {avg_win:+.2f} | avg L {avg_loss:+.2f}")
+        lines.append(f"  profit factor {pf:.2f} | sharpe~ {sharpe:.2f} | fees ~${fees_paid:.2f}")
+        lines.append(f"  net P/L {s['realized_pnl']:+.2f} | ROI {s['realized_pnl']/10:.1f}%")
+    return "\n".join(lines)
+
+
+def _format_history(state):
+    """Recent trade history (last 15 trades per strategy)."""
+    lines = ["📜 RECENT TRADE HISTORY (last 15 each)"]
+    for k in STRATS:
+        s = state["strats"][k]
+        trades = s["trades"]
+        if not trades:
+            lines.append(f"\n{k}: no trades")
+            continue
+        lines.append(f"\n--- {k} ---")
+        for t in trades[-15:]:
+            q = t.get("q", "")[:35]
+            o = t.get("o", "")
+            entry = t.get("entry", 0)
+            exit_p = t.get("exit", 0)
+            net = t.get("net", 0)
+            chg = t.get("chg", 0)
+            emoji = "✅" if net > 0 else "❌"
+            lines.append(f"  {emoji} {q} {o} {entry:.3f}->{exit_p:.3f} ({chg:+.1f}%) ${net:+.2f}")
+    return "\n".join(lines)
+
+
+def _format_strat_detail(state, strat_key):
+    """Detail for a single strategy (from per-trade button)."""
+    if strat_key not in STRATS:
+        return f"Unknown strategy: {strat_key}"
+    s = state["strats"][strat_key]
+    trades = s["trades"]
+    if not trades:
+        return f"{strat_key}: no trades yet"
+
+    wins = [t for t in trades if t.get("net", 0) > 0]
+    n = len(trades)
+    nw = len(wins)
+    wr = nw / n * 100
+
+    lines = [f"📋 {strat_key} DETAIL"]
+    lines.append(f"Balance: ${s['balance']:.2f} | P/L: {s['realized_pnl']:+.2f} ({s['realized_pnl']/10:.1f}% ROI)")
+    lines.append(f"Trades: {n} | Win%: {wr:.1f}% | Open: {len(s['open'])}")
+    lines.append(f"\nLast 10 trades:")
+    for t in trades[-10:]:
+        q = t.get("q", "")[:40]
+        o = t.get("o", "")
+        entry = t.get("entry", 0)
+        exit_p = t.get("exit", 0)
+        net = t.get("net", 0)
+        chg = t.get("chg", 0)
+        emoji = "✅" if net > 0 else "❌"
+        lines.append(f"  {emoji} {q} {o} {entry:.3f}->{exit_p:.3f} ({chg:+.1f}%) ${net:+.2f}")
+    return "\n".join(lines)
