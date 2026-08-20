@@ -503,7 +503,7 @@ def manage(s, markets, strat_key):
                 proceed = pos["sz"] * price
                 fee = (pos["cost"] + proceed) * FEE
                 net = proceed - pos["cost"] - fee
-                s["balance"] += proceed
+                s["balance"] += net
                 s["realized_pnl"] += net
                 s["volume"] += pos["cost"] + proceed
                 p = pos.get("assumed_pwin", 0.5)
@@ -534,7 +534,7 @@ def manage(s, markets, strat_key):
         proceed = pos["sz"] * price
         fee = (pos["cost"] + proceed) * FEE
         net = proceed - pos["cost"] - fee
-        s["balance"] += proceed
+        s["balance"] += net
         s["realized_pnl"] += net
         s["volume"] += pos["cost"] + proceed
         # instrumentation: Brier components, assumed_pwin, move_pct, market_type
