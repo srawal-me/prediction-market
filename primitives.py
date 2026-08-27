@@ -266,7 +266,7 @@ def extract_market_features(market: Dict, book: Dict) -> Dict:
     # Basic features
     features = {
         "volume24h": market.get("volume24h", 0),
-        "one_hour_change": market.get("one_hour_change", 0) / 100.0 if market.get("one_hour_change") else 0,
+        "one_hour_change": (market.get("one_hour_change") or 0) / 100.0,
         "spread": book.get("best_ask", 0) - book.get("best_bid", 0) if book.get("best_ask") and book.get("best_bid") else 0.02,
         "mid_price": (book.get("best_ask", 0) + book.get("best_bid", 0)) / 2 if book.get("best_ask") and book.get("best_bid") else 0.5,
         "best_bid": book.get("best_bid", 0),

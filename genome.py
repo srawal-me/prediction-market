@@ -65,7 +65,7 @@ class RegimeClassifier:
         vol = market.get("volatility_est", 0.2)
         spread = market.get("spread", 0.02)
         volume = market.get("volume24h", 0)
-        change_1h = abs(market.get("one_hour_change", 0)) / 100.0
+        change_1h = abs(market.get("one_hour_change") or 0) / 100.0
 
         if volume < self.volume_high_threshold:
             return "illiquid"
@@ -182,7 +182,7 @@ def generate_signal(market, book, regime):
     Edge: trends persist short-term on high-volume moves.
     Best in: trending regime.
     """
-    change_1h = market.get("one_hour_change", 0) / 100.0
+    change_1h = (market.get("one_hour_change") or 0) / 100.0
     volume = market.get("volume24h", 0)
 
     if volume < 100000:
@@ -295,7 +295,7 @@ def generate_signal(market, book, regime):
     prev_volume = market.get("prev_volume24h", volume)
 
     if volume > prev_volume * 3 and volume > 50000:  # 3x volume spike
-        change_1h = market.get("one_hour_change", 0) / 100.0
+        change_1h = (market.get("one_hour_change") or 0) / 100.0
         side = "buy" if change_1h > 0 else "sell"
         price = book["best_ask"] if side == "buy" else book["best_bid"]
 

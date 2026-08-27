@@ -56,7 +56,9 @@ class PrimitivePosterior:
             return self.mu + scale * random.gauss(0, 1)
         else:
             # Box-Muller for t-distribution approximation
-            return self.mu + scale * random.gauss(0, 1) * math.sqrt(df / random.chisquare(df))
+            # chi-square via gammavariate(df/2, 2)
+            chi2 = random.gammavariate(df / 2.0, 2.0)
+            return self.mu + scale * random.gauss(0, 1) * math.sqrt(df / chi2)
 
     def expected_value(self) -> float:
         """Expected value of this primitive (win_prob * avg_win + lose_prob * avg_loss)."""
