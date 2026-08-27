@@ -1,0 +1,73 @@
+# polymarket-life.service — systemd service for the Polymarket Life daemon
+#
+# Install:
+#   sudo cp polymarket-life.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable polymarket-life
+#   sudo systemctl start polymarket-life
+#
+# Logs:
+#   journalctl -u polymarket-life -f
+#
+# The service runs as the 'azureuser' user with the project directory as working dir.
+# Environment variables (Telegram, private keys) are loaded from /home/azureuser/prediction-market/.env
+
+[Unit]
+Description=Polymarket Life - Evolutionary Trading Bot (3 lives)
+Documentation=https://github.com/srawal-me/prediction-market
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=azureuser
+Group=azureuser
+WorkingDirectory=/home/azureuser/prediction-market
+Environment=PYTHONPATH=/home/azureuser/prediction-market
+Environment=PYTHONUNBUFFERED=1
+# Load environment from .env file (Telegram token, chat ID, private keys)
+EnvironmentFile=-/home/azureuser/prediction-market/.env
+# Use the virtual environment python
+ExecStart=/home/azureuser/prediction-market/.venv/bin/python polymarket_life.py --bankroll 100 --target 1000 --max-hours 168 --no-telegram
+# For LIVE trading (real money), use:
+# ExecStart=/home/azureuser/prediction-market/.venv/bin/python polymarket_life.py --bankroll 100 --target 1000 --max-hours 168 --live --no-telegram
+
+# Restart policy
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=SIGKILL SIGTERM
+
+# Resource limits
+MemoryMax=1G
+CPUQuota=50%
+TasksMax=100
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/azureuser/prediction-market
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=polymarket-life
+
+# Timeout
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
