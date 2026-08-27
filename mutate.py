@@ -10,7 +10,7 @@ new primitive code to add to the genome for the next life.
 import os
 import json
 import re
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
