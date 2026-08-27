@@ -116,6 +116,8 @@ You only EXECUTE and MANAGE RISK.
         model: str = "claude-sonnet-4-20250514",
         bankroll: float = 100,
         risk_params: Dict = None,
+        provider=None,
+        **provider_kwargs,
     ):
         # Tools for market data (no execution tools yet - dry run)
         registry = get_registry()
@@ -125,12 +127,24 @@ You only EXECUTE and MANAGE RISK.
             if t.name in ["fetch_market_detail", "fetch_order_book", "fetch_recent_trades"]
         ]
 
+        # Determine provider
+        if provider is None:
+            provider_str = os.environ.get("LLM_PROVIDER", "anthropic").lower()
+            from agents.base import LLMProvider
+            provider = LLMProvider(provider_str)
+
+        # Set default model based on provider
+        if model == "claude-sonnet-4-20250514" and provider == LLMProvider.OPENAI_COMPATIBLE:
+            model = os.environ.get("NVIDIA_MODEL") or "nvidia/nemotron-3-ultra"
+
         super().__init__(
             name="TradingAgent",
             system_prompt=self.SYSTEM_PROMPT,
             tools=tools,
             model=model,
+            provider=provider,
             anthropic_client=anthropic_client,
+            **provider_kwargs,
         )
 
         self.bankroll = bankroll

@@ -14,7 +14,7 @@ import time
 import signal
 import argparse
 import threading
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Union
 from datetime import datetime
 from pathlib import Path
 
@@ -32,13 +32,15 @@ from agents.controller import MetaController, PlanType
 from tools.market_data import MarketDataFetcher, fetch_markets, fetch_market_detail
 from tools.registry import get_registry
 
-import anthropic
+# Provider detection
+from agents.base import LLMProvider
 
 
 class AILifeDaemon:
     """
     The AI Life organism.
     Runs continuously: perceive -> deliberate -> act -> reflect -> evolve.
+    Supports Anthropic and OpenAI-compatible APIs (NVIDIA, OpenAI, Together, etc.)
     """
 
     def __init__(
@@ -49,16 +51,41 @@ class AILifeDaemon:
         dry_run: bool = True,
         anthropic_api_key: str = None,
         genome_path: str = None,
+        # Provider config
+        provider: Union[LLMProvider, str] = None,
+        model: str = None,
+        openai_api_key: str = None,
+        openai_base_url: str = None,
     ):
         self.starting_bankroll = starting_bankroll
         self.ascension_target = ascension_target
         self.max_lifespan_seconds = max_lifespan_hours * 3600
         self.dry_run = dry_run
 
-        # Anthropic client
-        self.anthropic_client = anthropic.Anthropic(
-            api_key=anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
-        )
+        # Determine provider from env or args
+        if provider is None:
+            provider_str = os.environ.get("LLM_PROVIDER", "anthropic").lower()
+            provider = LLMProvider(provider_str)
+        elif isinstance(provider, str):
+            provider = LLMProvider(provider.lower())
+
+        # Set default model based on provider
+        if model is None:
+            if provider == LLMProvider.OPENAI_COMPATIBLE:
+                model = os.environ.get("NVIDIA_MODEL") or "nvidia/nemotron-3-ultra"
+            else:
+                model = "claude-sonnet-4-20250514"
+
+        self.provider = provider
+        self.model = model
+
+        # Provider-specific kwargs
+        provider_kwargs = {}
+        if provider == LLMProvider.ANTHROPIC:
+            provider_kwargs["anthropic_api_key"] = anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
+        elif provider == LLMProvider.OPENAI_COMPATIBLE:
+            provider_kwargs["openai_api_key"] = openai_api_key or os.environ.get("NVIDIA_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            provider_kwargs["openai_base_url"] = openai_base_url or os.environ.get("NVIDIA_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
 
         # Load or create genome
         self.genome = load_genome(genome_path)
@@ -69,15 +96,17 @@ class AILifeDaemon:
         self.semantic = get_semantic_memory()
 
         # Specialist agents
-        self.researcher = ResearchAgent(anthropic_client=self.anthropic_client)
+        self.researcher = ResearchAgent(model=self.model, provider=self.provider, **provider_kwargs)
         self.trader = TradingAgent(
-            anthropic_client=self.anthropic_client,
+            model=self.model,
+            provider=self.provider,
             bankroll=starting_bankroll,
+            **provider_kwargs,
         )
-        self.evolver = EvolutionAgent(anthropic_client=self.anthropic_client)
+        self.evolver = EvolutionAgent(model=self.model, provider=self.provider, **provider_kwargs)
 
         # Meta-controller (the "self")
-        self.controller = MetaController(anthropic_client=self.anthropic_client)
+        self.controller = MetaController(model=self.model, provider=self.provider, **provider_kwargs)
 
         # Market data
         self.market_data = MarketDataFetcher()
@@ -550,7 +579,14 @@ def main():
     parser.add_argument("--max-hours", type=float, default=168, help="Max lifespan hours")
     parser.add_argument("--live", action="store_true", help="LIVE trading (real money)")
     parser.add_argument("--genome", type=str, help="Path to genome file")
-    parser.add_argument("--api-key", type=str, help="Anthropic API key")
+
+    # Provider args
+    parser.add_argument("--provider", type=str, choices=["anthropic", "openai_compatible", "nvidia"],
+                        default=os.environ.get("LLM_PROVIDER", "anthropic"),
+                        help="LLM provider: anthropic, openai_compatible, nvidia")
+    parser.add_argument("--model", type=str, help="Model name (overrides default for provider)")
+    parser.add_argument("--api-key", type=str, help="API key (Anthropic or OpenAI-compatible)")
+    parser.add_argument("--base-url", type=str, help="Base URL for OpenAI-compatible APIs")
 
     args = parser.parse_args()
 
@@ -564,13 +600,21 @@ def main():
             print("Aborted.")
             sys.exit(1)
 
+    # Normalize provider
+    if args.provider == "nvidia":
+        args.provider = "openai_compatible"
+
     daemon = AILifeDaemon(
         starting_bankroll=args.bankroll,
         ascension_target=args.target,
         max_lifespan_hours=args.max_hours,
         dry_run=not args.live,
-        anthropic_api_key=args.api_key,
+        anthropic_api_key=args.api_key if args.provider == "anthropic" else None,
         genome_path=args.genome,
+        provider=args.provider,
+        model=args.model,
+        openai_api_key=args.api_key if args.provider == "openai_compatible" else None,
+        openai_base_url=args.base_url,
     )
 
     try:

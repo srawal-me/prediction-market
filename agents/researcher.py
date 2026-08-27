@@ -70,17 +70,31 @@ OUTPUT FORMAT: Return JSON with findings, validated facts, new hypotheses, and s
         self,
         anthropic_client=None,
         model: str = "claude-sonnet-4-20250514",
+        provider=None,
+        **provider_kwargs,
     ):
         # Get all tools
         registry = get_registry()
         tools = registry.get_all()
+
+        # Determine provider
+        if provider is None:
+            provider_str = os.environ.get("LLM_PROVIDER", "anthropic").lower()
+            from agents.base import LLMProvider
+            provider = LLMProvider(provider_str)
+
+        # Set default model based on provider
+        if model == "claude-sonnet-4-20250514" and provider == LLMProvider.OPENAI_COMPATIBLE:
+            model = os.environ.get("NVIDIA_MODEL") or "nvidia/nemotron-3-ultra"
 
         super().__init__(
             name="ResearchAgent",
             system_prompt=self.SYSTEM_PROMPT,
             tools=[Tool(t.name, t.description, t.parameters, t.function) for t in tools],
             model=model,
+            provider=provider,
             anthropic_client=anthropic_client,
+            **provider_kwargs,
         )
 
         # Direct tool instances for programmatic use

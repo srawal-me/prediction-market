@@ -88,11 +88,25 @@ OUTPUT: JSON plan with type, reasoning, priority, payload, expected_outcome, ris
         self,
         anthropic_client=None,
         model: str = "claude-sonnet-4-20250514",
+        provider=None,
+        **provider_kwargs,
     ):
+        # Determine provider
+        if provider is None:
+            provider_str = os.environ.get("LLM_PROVIDER", "anthropic").lower()
+            from agents.base import LLMProvider
+            provider = LLMProvider(provider_str)
+
+        # Set default model based on provider
+        if model == "claude-sonnet-4-20250514" and provider == LLMProvider.OPENAI_COMPATIBLE:
+            model = os.environ.get("NVIDIA_MODEL") or "nvidia/nemotron-3-ultra"
+
         self.llm = create_llm_agent(
             name="MetaController",
             system_prompt=self.SYSTEM_PROMPT,
             model=model,
+            provider=provider,
+            **provider_kwargs,
         )
         self.anthropic_client = anthropic_client
         self.model = model
