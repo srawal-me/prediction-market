@@ -1,0 +1,23 @@
+[Unit]
+Description=AI Life - Autonomous Polymarket Organism
+After=network.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/home/azureuser/prediction-market
+Environment=ANTHROPIC_API_KEY=<YOUR_ANTHROPIC_API_KEY>
+Environment=FIRECRAWL_API_KEY=<YOUR_FIRECRAWL_API_KEY>
+Environment=POLYMARKET_PRIVATE_KEY=<YOUR_PRIVATE_KEY>
+ExecStart=/usr/bin/python3 /home/azureuser/prediction-market/ai_life.py --bankroll 100 --target 1000 --max-hours 168 --live
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+# Resource limits
+MemoryMax=2G
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target
