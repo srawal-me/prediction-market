@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import sys
 import signal
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
 from pathlib import Path
 
