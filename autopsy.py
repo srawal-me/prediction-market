@@ -202,7 +202,13 @@ def _analyze_losers(trades: List[Dict], bandit) -> List[Dict]:
 def _analyze_fees(life, risk_engine, trades: List[Dict]) -> Dict:
     """Analyze fee impact."""
     if not trades:
-        return {"total_fees": 0, "fees_per_trade": 0, "fee_drag_pct": 0}
+        return {
+            "total_fees_paid": 0.0,
+            "fees_per_trade": 0.0,
+            "fee_drag_pct": 0.0,
+            "fees_as_pct_of_starting_bankroll": 0.0,
+            "by_primitive": {},
+        }
 
     total_fees = sum(t.get("fee", 0) for t in trades)
     total_gross_pnl = sum(t.get("gross_pnl", 0) for t in trades)
